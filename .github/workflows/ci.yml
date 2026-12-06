@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  lint-and-test:
+    name: POSIX Lint & Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install OpenSSH server & POSIX shells
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends openssh-server dash busybox shellcheck
+
+      - name: Run ShellCheck (strict POSIX sh)
+        run: shellcheck -s sh -x -P SCRIPTDIR sshd-harden tests/test_sshd_harden.sh
+
+      - name: Syntax check across POSIX shells
+        run: |
+          sh -n sshd-harden tests/test_sshd_harden.sh
+          dash -n sshd-harden tests/test_sshd_harden.sh
+          bash --posix -n sshd-harden tests/test_sshd_harden.sh
+          busybox sh -n sshd-harden tests/test_sshd_harden.sh
+
+      - name: Run POSIX test suite (dash)
+        run: dash tests/test_sshd_harden.sh
+
+      - name: Run POSIX test suite (BusyBox ash)
+        run: busybox sh tests/test_sshd_harden.sh
+
+      - name: Run root dry-run smoke test
+        run: sudo ./sshd-harden --dry-run --diff --no-color

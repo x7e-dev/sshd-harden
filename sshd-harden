@@ -1,0 +1,2546 @@
+#!/bin/sh
+
+# Strict POSIX shell safety settings:
+#   -e : Exit immediately if any command returns a non-zero status.
+#   -u : Treat references to unset variables as errors (prevents accidental empty paths).
+set -eu
+
+# Restrict default permissions on every file and directory created by this script
+# to owner-only (0600 for files, 0700 for directories), protecting staged configs,
+# temporary private host keys, and backups from local unprivileged users.
+umask 077
+
+# ==============================================================================
+# Script Name: sshd-harden
+# Description: Automates the hardening of the OpenSSH daemon (sshd).
+#              Validates configuration syntax on staged temporary files before
+#              applying atomically, backs up existing configuration and host
+#              keys, probes modern cryptographic algorithms (including
+#              post-quantum KEX & host keys) and platform options, and prevents
+#              lockouts.
+#
+# Execution Overview:
+#   1. Parse CLI options, validate arguments, and handle standalone modes
+#      (--list-backups, --rollback, --firewall-guide, --version).
+#   2. Probe the host environment (root privilege, sshd binary, FIPS mode,
+#      existing Port/ListenAddress/drop-ins, supported sshd directives, init
+#      system / systemd socket activation, and supported crypto algorithms).
+#   3. Run lockout-prevention safety gates (verify populated authorized_keys
+#      for regular/admin users, validate --allow-group, guard root-only setups).
+#   4. Preview the plan (and optional --diff / --dry-run) before touching disk.
+#   5. Back up existing sshd_config (0700 dir / 0600 files), manage host keys
+#      atomically in a 0700 staging directory, validate staged config via
+#      `sshd -t`, atomically replace sshd_config, and reload/restart sshd with
+#      automatic rollback on failure.
+#
+# Platforms:   OpenBSD, FreeBSD, NetBSD, Linux (Debian, Ubuntu, RHEL, Rocky,
+#              AlmaLinux, Fedora, Alpine, Arch, Gentoo, etc.)
+#
+# WARNING:     This script disables password-based authentication. Ensure you
+#              have SSH keys configured for a regular user before applying,
+#              otherwise you may be locked out.
+#
+# Usage:       Run as root (via doas or sudo):
+#              sshd-harden [OPTIONS]
+# ==============================================================================
+
+# --- Script Identity & Version ---
+SCRIPT_VERSION="1.0.0"
+SCRIPT_NAME="${0##*/}"
+[ -z "${SCRIPT_NAME}" ] && SCRIPT_NAME="sshd-harden"
+case "$0" in
+    /usr/local/sbin/*|/usr/local/bin/*|/usr/sbin/*|/usr/bin/*|/sbin/*|/bin/*)
+        SCRIPT_CMD="${SCRIPT_NAME}"
+        ;;
+    *)
+        SCRIPT_CMD="$0"
+        ;;
+esac
+
+# --- Configuration & Defaults ---
+SSHD_CONFIG="/etc/ssh/sshd_config"      # Target sshd_config path (overridable via -c/--config)
+SSH_DIR="/etc/ssh"                      # Directory containing sshd_config (re-derived after arg parsing)
+HOSTKEY_DIR="/etc/ssh"                  # Directory where ssh_host_*_key files live
+BACKUP_DIR="/etc/ssh/backups"           # Timestamped backup storage (enforced 0700)
+TIMESTAMP=$(date "+%Y%m%d-%H%M%S")      # Shared timestamp linking config + host key backups for this run
+OS_NAME=$(uname -s 2>/dev/null || printf '%s' "Unknown")
+SCRATCH_TMP_DIR=""                      # RAM-backed tmpfs (when available) or /tmp for ephemeral scratch files
+
+# --- CLI Flags & User Options ---
+ASSUME_YES=0                # -y/--yes: skip interactive confirmation prompts
+REGEN_KEYS=""               # Host key regen policy: "" (prompt), "yes" (--regen-keys), "no" (--no-regen-keys)
+DRY_RUN=0                   # -n/--dry-run: stage & validate config without modifying live files
+SHOW_DIFF=0                 # -d/--diff: print unified diff against existing sshd_config
+QUIET=0                     # -q/--quiet: suppress info output (warnings/errors still go to stderr)
+NO_COLOR_FLAG=0             # --no-color: disable ANSI escape sequences
+LIST_BACKUPS=0              # --list-backups: print available backup timestamps and exit
+ROLLBACK_MODE=0             # --rollback: restore config/host keys from a backup and exit
+ROLLBACK_TARGET=""          # Optional timestamp passed to --rollback (empty = latest)
+FIREWALL_GUIDE_ONLY=0       # --firewall-guide: print OS-specific firewall guidance and exit
+ALLOW_ROOT_ONLY=0           # --allow-root-only: enable key-only root login ONLY when no regular user has keys
+PERMIT_ROOT_LOGIN=""        # "" (defaults to "no") or "prohibit-password" (--permit-root-login)
+ALLOW_GROUP=""              # -g/--allow-group: optional AllowGroups restriction
+CLI_PORT=""                 # Explicit port from -p/--port (takes precedence over detected port)
+SSH_PORT=""                 # Resolved SSH port written into sshd_config
+PORT_SOURCE="default"       # Human-readable label explaining where SSH_PORT came from
+MAX_SESSIONS="5"            # --max-sessions: MaxSessions directive value (1-100)
+CLI_LISTEN_ADDRS=""         # Space-separated addresses collected from -L/--listen-address
+LISTEN_ADDRS=""             # Resolved ListenAddress values (empty = omit directive, bind all interfaces)
+LISTEN_SOURCE="default"     # Human-readable label explaining where LISTEN_ADDRS came from
+ALLOW_TCP_FORWARDING="no"   # --allow-tcp-forwarding toggles this to "yes"
+ALLOW_AGENT_FORWARDING="no" # --allow-agent-forwarding toggles this to "yes"
+STRICT_TERRAPIN=0           # --strict-terrapin: omit chacha20-poly1305 (CVE-2023-48795 mitigation)
+COMPAT_KEX=0                # --compat-kex: append classical Curve25519/DH KEX after post-quantum KEX
+
+# --- Detected Capabilities & Runtime State ---
+SSHD_BIN=""                     # Absolute path to sshd executable
+INIT_SYSTEM="unknown"           # Detected service manager: rcctl, systemd, openrc, service, rcd, unknown
+SVC_NAME="sshd"                 # Service unit/script name (usually "sshd", or "ssh" on Debian/Ubuntu)
+SSH_SOCKET_ACTIVE=0             # 1 if systemd socket activation (ssh.socket/sshd.socket) is active
+SSH_SOCKET_UNIT=""              # Active systemd socket unit name, if any
+FIPS_MODE=0                     # 1 if Linux kernel FIPS mode (/proc/sys/crypto/fips_enabled=1) is active
+KBD_KEYWORD="KbdInteractiveAuthentication" # Falls back to ChallengeResponseAuthentication on OpenSSH < 8.7
+SUPPORT_USE_PAM=0               # 1 if sshd accepts `UsePAM yes` (Linux/FreeBSD; omitted on OpenBSD/Alpine)
+SUPPORT_GSSAPI=0                # 1 if sshd accepts `GSSAPIAuthentication no`
+SUPPORT_VERSION_ADDENDUM=0      # 1 if sshd accepts `VersionAddendum none` (hides distro banner suffix)
+SUPPORT_PER_SOURCE_PENALTIES=0  # 1 if sshd accepts `PerSourcePenalties yes` (OpenSSH 9.8+ rate throttling)
+SUPPORT_MLDSA_HOSTKEY=0         # 1 if sshd supports PQ hybrid ML-DSA-44+Ed25519 host keys (OpenSSH 10.6+)
+MLDSA_KEY_ALG=""                # Wire algorithm name (ssh-mldsa44-ed25519 or @openssh.com variant)
+MLDSA_KEYGEN_TYPE=""            # Type string passed to `ssh-keygen -t` for ML-DSA-44+Ed25519
+HOSTKEY_ALGORITHMS=""           # Comma-separated HostKeyAlgorithms value probed via `ssh -Q`
+KEX_ALGORITHMS=""               # Comma-separated KexAlgorithms value probed via `ssh -Q`
+KEX_MODE=""                     # Human-readable summary of chosen KEX policy for pre-flight banner
+CIPHERS=""                      # Comma-separated Ciphers value probed via `ssh -Q`
+MACS=""                         # Comma-separated MACs value probed via `ssh -Q`
+DROPIN_FILES=""                 # Non-empty *.conf files found in sshd_config.d/ (surfaced as a warning)
+HAS_AUTH_KEYS_CMD=0             # 1 if existing config uses AuthorizedKeysCommand (dynamic key lookup)
+HAS_AUTH_KEYS2=0                # 1 if any user relies on legacy ~/.ssh/authorized_keys2
+KEYED_REGULAR_USERS=""          # Space-separated non-root users with valid authorized SSH keys
+KEYED_ADMIN_USERS=""            # Subset of keyed regular users in wheel, sudo, or admin groups
+KEYED_GROUP_USERS=""            # Subset of keyed users belonging to ALLOW_GROUP
+PRIMARY_TEST_USER=""            # Best username to suggest in the final verification ssh command
+
+# --- Temporary Paths (tracked globally so cleanup() always removes them) ---
+TEMP_CONFIG=""      # Staged replacement sshd_config (cleared once atomically renamed into place)
+PROBE_TMP=""        # Scratch file reused by probe_sshd_option()
+PASSWD_TMP=""       # Snapshot of `getent passwd` output for user scanning
+DRY_DUMMY_DIR=""    # Temp dir for ephemeral dummy host keys during dry-run syntax validation
+TMP_KEY_DIR=""      # Private (0700) staging dir inside HOSTKEY_DIR for newly generated host keys
+
+# --- Backup / Rollback / Service State ---
+BACKUP_FILE=""      # Path to this run's sshd_config backup (used for automatic rollback on failure)
+KEYS_REGENERATED=0  # 1 once existing host keys have been replaced during this run
+MLDSA_KEY_CREATED=0 # 1 once a new ML-DSA-44+Ed25519 host key has been installed during this run
+ACTION_DESC=""      # "reload" or "restart" determined by apply_service_change()
+ACTION_CMD_DISPLAY="" # Formatted service reload/restart command for user display
+SVC_APPLIED=0       # 1 if sshd was reloaded/restarted during this run
+
+# --- UI Styling Variables (populated by init_ui once CLI flags are parsed) ---
+USE_COLOR=0
+C_RESET=""
+C_BOLD=""
+C_DIM=""
+C_RED=""
+C_GREEN=""
+C_YELLOW=""
+C_BLUE=""
+C_CYAN=""
+SYM_OK="[OK]"
+SYM_ERR="[X]"
+SYM_WARN="[!]"
+SYM_ARROW="->"
+SYM_HR="-"
+
+# ==============================================================================
+# Cleanup & Temporary File Helpers
+# ==============================================================================
+
+# Centralized exit/signal trap handler. Guarantees no staged configs, temp key
+# staging directories, passwd dumps, or probe files are left behind if the
+# script exits normally, fails under `set -e`, or is interrupted (Ctrl+C).
+cleanup() {
+    [ -n "${TEMP_CONFIG}" ] && rm -f "${TEMP_CONFIG}" 2>/dev/null || true
+    [ -n "${PROBE_TMP}" ] && rm -f "${PROBE_TMP}" 2>/dev/null || true
+    [ -n "${PASSWD_TMP}" ] && rm -f "${PASSWD_TMP}" 2>/dev/null || true
+    [ -n "${DRY_DUMMY_DIR}" ] && rm -rf "${DRY_DUMMY_DIR}" 2>/dev/null || true
+    [ -n "${TMP_KEY_DIR}" ] && rm -rf "${TMP_KEY_DIR}" 2>/dev/null || true
+}
+trap cleanup EXIT INT TERM HUP
+
+# Select a temporary directory for ephemeral scratch files (sshd option probes,
+# `getent passwd` snapshots, dry-run dummy keys, and dry-run staged configs):
+#   1. Respect an explicit writable $TMPDIR if the caller set one.
+#   2. On Linux, prefer a RAM-backed tmpfs mount (/run when root, or /dev/shm)
+#      so ephemeral scratch data and dummy keys never touch persistent storage.
+#   3. Fall back to /tmp on BSD/macOS or when no tmpfs mount is available.
+#
+# NOTE: Live replacement files (staged sshd_config and newly generated host keys)
+# are intentionally staged inside SSH_DIR / HOSTKEY_DIR (same filesystem) rather
+# than in RAM so `mv -f` performs an atomic rename(2) instead of a cross-device
+# copy that could leave a truncated config or key on crash/ENOSPC.
+select_scratch_tmp_dir() {
+    if [ -n "${TMPDIR:-}" ] && [ -d "${TMPDIR}" ] && [ -w "${TMPDIR}" ]; then
+        printf '%s' "${TMPDIR%/}"
+        return 0
+    fi
+
+    if [ -r /proc/mounts ]; then
+        if [ "$(id -u)" -eq 0 ] && [ -d /run ] && [ -w /run ] \
+            && awk '$2 == "/run" && ($3 == "tmpfs" || $3 == "ramfs") { found=1; exit } END { exit !found }' /proc/mounts 2>/dev/null; then
+            printf '%s' "/run"
+            return 0
+        fi
+        if [ -d /dev/shm ] && [ -w /dev/shm ] \
+            && awk '$2 == "/dev/shm" && ($3 == "tmpfs" || $3 == "ramfs") { found=1; exit } END { exit !found }' /proc/mounts 2>/dev/null; then
+            printf '%s' "/dev/shm"
+            return 0
+        fi
+    fi
+
+    printf '%s' "/tmp"
+}
+
+# Lazily initialize and return SCRATCH_TMP_DIR
+get_scratch_tmp_dir() {
+    if [ -z "${SCRATCH_TMP_DIR}" ]; then
+        SCRATCH_TMP_DIR=$(select_scratch_tmp_dir)
+    fi
+    printf '%s' "${SCRATCH_TMP_DIR}"
+}
+
+# Create a private (0600) temporary file safely across POSIX platforms.
+# Uses mktemp when available; otherwise falls back to POSIX noclobber (`set -C`)
+# so file creation fails atomically rather than following a pre-existing symlink.
+make_temp_file() {
+    _dir="${1%/}"
+    [ -z "${_dir}" ] && _dir="/"
+    _prefix="$2"
+    if command -v mktemp >/dev/null 2>&1; then
+        mktemp "${_dir}/${_prefix}.XXXXXX"
+    else
+        _path="${_dir}/${_prefix}.${TIMESTAMP}.$$"
+        ( set -C; : > "${_path}" )
+        chmod 600 "${_path}"
+        printf '%s\n' "${_path}"
+    fi
+}
+
+# Create a private (0700) temporary directory safely across POSIX platforms.
+# Uses `mktemp -d` when available, falling back to `mkdir -m 700` (which is atomic).
+make_temp_dir() {
+    _dir="${1%/}"
+    [ -z "${_dir}" ] && _dir="/"
+    _prefix="$2"
+    if command -v mktemp >/dev/null 2>&1; then
+        mktemp -d "${_dir}/${_prefix}.XXXXXX"
+    else
+        _path="${_dir}/${_prefix}.${TIMESTAMP}.$$"
+        mkdir -m 700 "${_path}"
+        printf '%s\n' "${_path}"
+    fi
+}
+
+# ==============================================================================
+# Terminal UI & Logging Helpers (POSIX-safe, NO_COLOR & TTY aware)
+# ==============================================================================
+
+# Enable ANSI colors and Unicode symbols only when stdout is an interactive TTY
+# and the user/environment has not opted out (--no-color, NO_COLOR, TERM=dumb).
+init_ui() {
+    if [ "${NO_COLOR_FLAG}" -eq 0 ] \
+        && [ -t 1 ] \
+        && [ -z "${NO_COLOR:-}" ] \
+        && [ "${TERM:-}" != "dumb" ]; then
+        USE_COLOR=1
+        _esc=$(printf '\033')
+        C_RESET="${_esc}[0m"
+        C_BOLD="${_esc}[1m"
+        C_DIM="${_esc}[2m"
+        C_RED="${_esc}[31m"
+        C_GREEN="${_esc}[32m"
+        C_YELLOW="${_esc}[33m"
+        C_BLUE="${_esc}[34m"
+        C_CYAN="${_esc}[36m"
+    fi
+
+    # Upgrade ASCII status glyphs to UTF-8 only on UTF-8 locales attached to a TTY
+    _locale="${LC_ALL:-${LC_CTYPE:-${LANG:-}}}"
+    if [ -t 1 ] && [ "${TERM:-}" != "dumb" ]; then
+        case "${_locale}" in
+            *UTF-8*|*utf-8*|*UTF8*|*utf8*)
+                SYM_OK="✓"
+                SYM_ERR="✗"
+                SYM_WARN="!"
+                SYM_ARROW="▸"
+                SYM_HR="─"
+                ;;
+        esac
+    fi
+}
+
+# Print a 65-character horizontal divider (suppressed under --quiet)
+print_hr() {
+    [ "${QUIET}" -eq 1 ] && return 0
+    _i=0
+    _line=""
+    while [ "${_i}" -lt 65 ]; do
+        _line="${_line}${SYM_HR}"
+        _i=$((_i + 1))
+    done
+    printf '%s%s%s\n' "${C_DIM}" "${_line}" "${C_RESET}"
+}
+
+# Section header banner (suppressed under --quiet)
+log_banner() {
+    [ "${QUIET}" -eq 1 ] && return 0
+    printf '\n%s%s%s %s%s\n' "${C_BOLD}" "${C_CYAN}" "${SYM_ARROW}" "$1" "${C_RESET}"
+    print_hr
+}
+
+# Numbered progress step heading, e.g. "[1/5] Checking SSH keys..." (suppressed under --quiet)
+log_step() {
+    [ "${QUIET}" -eq 1 ] && return 0
+    _step_num="$1"
+    _step_msg="$2"
+    printf '\n%s%s[%s]%s %s%s%s\n' "${C_BOLD}" "${C_CYAN}" "${_step_num}" "${C_RESET}" "${C_BOLD}" "${_step_msg}" "${C_RESET}"
+}
+
+# Informational bullet line (suppressed under --quiet)
+log_info() {
+    [ "${QUIET}" -eq 1 ] && return 0
+    printf '  %s%s%s %s\n' "${C_DIM}" "${SYM_ARROW}" "${C_RESET}" "$1"
+}
+
+# Success status line (suppressed under --quiet)
+log_ok() {
+    [ "${QUIET}" -eq 1 ] && return 0
+    printf '  %s%s%s %s\n' "${C_GREEN}" "${SYM_OK}" "${C_RESET}" "$1"
+}
+
+# Warning line: always emitted to stderr, even under --quiet
+log_warn() {
+    printf '  %s%s%s %sWarning:%s %s\n' "${C_YELLOW}" "${SYM_WARN}" "${C_RESET}" "${C_BOLD}${C_YELLOW}" "${C_RESET}" "$1" >&2
+}
+
+# Error line: always emitted to stderr, even under --quiet
+log_err() {
+    printf '  %s%s%s %sError:%s %s\n' "${C_RED}" "${SYM_ERR}" "${C_RESET}" "${C_BOLD}${C_RED}" "${C_RESET}" "$1" >&2
+}
+
+# Aligned key : value row for summary cards (suppressed under --quiet)
+log_kv() {
+    [ "${QUIET}" -eq 1 ] && return 0
+    printf '  %s%-18s%s : %s\n' "${C_DIM}" "$1" "${C_RESET}" "$2"
+}
+
+# Standardized interactive [y/N] prompt.
+# Fails closed (returns 1) if stdin is not a TTY, on EOF, or on any answer other
+# than y/yes, so piped or unattended invocations never accidentally proceed.
+confirm() {
+    _prompt="$1"
+    if [ ! -t 0 ]; then
+        log_err "Interactive confirmation required ('${_prompt}'), but stdin is not a TTY. Re-run interactively or pass -y/--yes."
+        return 1
+    fi
+    printf '\n%s%s%s %s %s[y/N]%s: ' "${C_BOLD}" "${C_BLUE}" "?" "${_prompt}" "${C_DIM}" "${C_RESET}"
+    _ans=""
+    if ! read -r _ans; then
+        printf '\n'
+        return 1
+    fi
+    case "${_ans}" in
+        [Yy]|[Yy][Ee][Ss]) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# ==============================================================================
+# Help & Version Output
+# ==============================================================================
+
+show_version() {
+    printf '%s %s\n' "${SCRIPT_NAME}" "${SCRIPT_VERSION}"
+}
+
+show_help() {
+    cat << EOF
+Usage: ${SCRIPT_CMD} [OPTIONS]
+
+Automates hardening of the OpenSSH daemon (sshd) across OpenBSD, FreeBSD,
+NetBSD, and Linux distributions using strictly POSIX /bin/sh.
+
+Core Options:
+  -h, --help                  Show this help message and exit
+  -V, --version               Show script version and exit
+  -y, --yes                   Non-interactive mode (assume yes to confirmations)
+  -n, --dry-run               Generate, diff, and validate config without modifying files
+  -d, --diff                  Display unified diff against existing sshd_config
+  -q, --quiet                 Suppress informational output (errors/warnings still shown)
+      --no-color              Disable ANSI color output (also honors NO_COLOR=1)
+
+Configuration Options:
+  -c, --config PATH           Target sshd_config path (default: /etc/ssh/sshd_config)
+  -p, --port PORT             Set SSH port (default: preserves existing port, or 22)
+  -L, --listen-address ADDR   Bind sshd to ADDR (repeatable; default: preserves existing)
+  -g, --allow-group GROUP     Restrict SSH logins to a specific group (e.g. wheel, sshusers)
+      --max-sessions N        Set MaxSessions limit 1-100 (default: 5)
+      --permit-root-login     Permit key-based root login (prohibit-password)
+      --allow-root-only       Permit key-based root login ONLY if no regular user has a key
+      --allow-tcp-forwarding  Enable TCP port forwarding (ssh -L / -D) (default: disabled)
+      --allow-agent-forwarding Enable SSH agent forwarding (ssh -A) (default: disabled)
+      --strict-terrapin       Omit chacha20-poly1305 to eliminate Terrapin risk for unpatched peers
+      --compat-kex            Include classical KEX fallbacks (Curve25519/DH) for legacy clients
+
+Host Key & Recovery Options:
+      --regen-keys            Force regeneration of host keys (PQ hybrid if supported, Ed25519, RSA-4096)
+      --no-regen-keys         Skip regenerating existing host keys (generates missing keys only)
+      --list-backups          List timestamped backups available for rollback and exit
+      --rollback [TIMESTAMP]  Restore sshd_config and host keys from backup (default: latest)
+      --firewall-guide        Print OS-specific firewall rate-limiting guidance and exit
+
+Notes:
+  Options taking a value also accept --option=value syntax (e.g. --port=2222).
+EOF
+}
+
+# ==============================================================================
+# Host Key Fingerprint & Diff Utilities
+# ==============================================================================
+
+# Print SHA-256 fingerprints for every host key in HOSTKEY_DIR so the operator
+# can verify the host's identity out-of-band (especially after regenerating keys).
+# Prefers reading the world-readable .pub file so non-root --dry-run still works.
+print_host_key_fingerprints() {
+    [ "${QUIET}" -eq 1 ] && return 0
+    _found_key=0
+    for _key in "${HOSTKEY_DIR}"/ssh_host_*_key; do
+        [ -f "${_key}" ] || continue
+        _fp=""
+        if [ -f "${_key}.pub" ]; then
+            _fp=$(ssh-keygen -lf "${_key}.pub" 2>/dev/null || true)
+        elif [ -r "${_key}" ]; then
+            _fp=$(ssh-keygen -lf "${_key}" 2>/dev/null || true)
+        fi
+        if [ -n "${_fp}" ]; then
+            if [ "${_found_key}" -eq 0 ]; then
+                printf '\n%sActive Host Key Fingerprints (SHA-256):%s\n' "${C_BOLD}" "${C_RESET}"
+                _found_key=1
+            fi
+            printf '  %s%s%s\n' "${C_DIM}" "${_fp}" "${C_RESET}"
+        fi
+    done
+    if [ "${_found_key}" -eq 0 ]; then
+        printf '\n%sActive Host Key Fingerprints (SHA-256):%s\n' "${C_BOLD}" "${C_RESET}"
+        printf '  %s(No readable host keys found in %s/)%s\n' "${C_DIM}" "${HOSTKEY_DIR}" "${C_RESET}"
+    fi
+}
+
+# Display a unified diff comparing the current sshd_config against the staged
+# replacement file ($1), colorizing additions/removals when ANSI color is active.
+show_config_diff() {
+    _new_cfg="$1"
+    if ! command -v diff >/dev/null 2>&1; then
+        log_info "diff utility not available; skipping configuration diff."
+        return 0
+    fi
+    if [ ! -f "${SSHD_CONFIG}" ]; then
+        log_info "No existing ${SSHD_CONFIG} to diff against."
+        return 0
+    fi
+    if [ ! -r "${SSHD_CONFIG}" ]; then
+        log_warn "Cannot read ${SSHD_CONFIG} (permission denied); run as root to view diff."
+        return 0
+    fi
+
+    # `diff` exits 1 when files differ; `|| true` prevents `set -e` from aborting
+    _diff_out=$(diff -u "${SSHD_CONFIG}" "${_new_cfg}" 2>/dev/null || true)
+    if [ -z "${_diff_out}" ]; then
+        log_ok "Proposed configuration is identical to existing ${SSHD_CONFIG}."
+        return 0
+    fi
+
+    printf '\n%sConfiguration Diff (%s -> proposed):%s\n' "${C_BOLD}" "${SSHD_CONFIG}" "${C_RESET}"
+    print_hr
+    if [ "${USE_COLOR}" -eq 1 ]; then
+        printf '%s\n' "${_diff_out}" | while IFS= read -r _dline; do
+            case "${_dline}" in
+                '---'*|'+++'*) printf '%s%s%s\n' "${C_BOLD}" "${_dline}" "${C_RESET}" ;;
+                '@@'*)         printf '%s%s%s\n' "${C_CYAN}" "${_dline}" "${C_RESET}" ;;
+                '+'*)          printf '%s%s%s\n' "${C_GREEN}" "${_dline}" "${C_RESET}" ;;
+                '-'*)          printf '%s%s%s\n' "${C_RED}" "${_dline}" "${C_RESET}" ;;
+                *)             printf '%s\n' "${_dline}" ;;
+            esac
+        done
+    else
+        printf '%s\n' "${_diff_out}"
+    fi
+    print_hr
+}
+
+# ==============================================================================
+# Privilege, Binary, and Platform Detection
+# ==============================================================================
+
+# Ensure the script is running with root privileges before modifying system files.
+# Non-root execution is allowed ONLY during --dry-run (with reduced visibility into
+# root-only files like other users' ~/.ssh directories or 0600 sshd_config).
+check_root() {
+    if [ "$(id -u)" -ne 0 ]; then
+        if [ "${DRY_RUN}" -eq 1 ]; then
+            log_warn "Running dry-run as non-root user. Some checks (other users' ~/.ssh, unreadable sshd_config) will be limited."
+        else
+            log_err "This script must be run as root (e.g. via doas or sudo)."
+            exit 1
+        fi
+    fi
+}
+
+# Locate the sshd binary. Checks well-known system sbin directories first because
+# non-login `sudo` / `su` environments often omit /usr/sbin or /usr/local/sbin
+# from PATH, and fixed system paths avoid accidentally running a shadowed binary.
+detect_sshd_binary() {
+    for _cand in /usr/sbin/sshd /usr/local/sbin/sshd /sbin/sshd; do
+        if [ -x "${_cand}" ]; then
+            SSHD_BIN="${_cand}"
+            return 0
+        fi
+    done
+    if command -v sshd >/dev/null 2>&1; then
+        SSHD_BIN=$(command -v sshd)
+        return 0
+    fi
+    log_err "Could not locate sshd binary in /usr/sbin, /usr/local/sbin, /sbin, or PATH."
+    exit 1
+}
+
+# Check whether Linux kernel FIPS 140 mode is enabled. When active, non-FIPS
+# algorithms (ChaCha20-Poly1305 and UMAC-128) are excluded from the config so
+# sshd does not fail validation or reject connections under system crypto policy.
+detect_fips_mode() {
+    if [ -r /proc/sys/crypto/fips_enabled ]; then
+        _fips_val=$(cat /proc/sys/crypto/fips_enabled 2>/dev/null || printf '0')
+        if [ "${_fips_val}" = "1" ]; then
+            FIPS_MODE=1
+        fi
+    fi
+}
+
+# Probe whether the installed sshd binary accepts a single configuration directive.
+# Writes the directive to a reusable scratch temp file (in RAM tmpfs when available)
+# and runs `sshd -t -f`. Because `sshd -t` may still exit non-zero due to unreadable
+# host keys on non-root runs, stderr is matched specifically for unsupported options.
+probe_sshd_option() {
+    _opt_line="$1"
+    if [ -z "${PROBE_TMP}" ]; then
+        _scratch=$(get_scratch_tmp_dir)
+        PROBE_TMP=$(make_temp_file "${_scratch}" "sshd_probe")
+    fi
+    printf '%s\n' "${_opt_line}" > "${PROBE_TMP}"
+    _probe_out=$("${SSHD_BIN}" -t -f "${PROBE_TMP}" 2>&1 || true)
+    if printf '%s\n' "${_probe_out}" | grep -Eiq 'Bad configuration option|Unsupported option|deprecated|terminating,'; then
+        return 1
+    fi
+    return 0
+}
+
+# Dynamically probe optional / version-specific sshd directives so the generated
+# config stays valid across OpenSSH 8.0-10.6+ and across PAM vs non-PAM platforms.
+detect_sshd_capabilities() {
+    # OpenSSH 8.7+ renamed ChallengeResponseAuthentication -> KbdInteractiveAuthentication
+    if probe_sshd_option "KbdInteractiveAuthentication no"; then
+        KBD_KEYWORD="KbdInteractiveAuthentication"
+    else
+        KBD_KEYWORD="ChallengeResponseAuthentication"
+    fi
+
+    # Enable UsePAM on Linux/FreeBSD builds that support PAM (keeps locked-shadow
+    # cloud accounts usable with SSH keys and preserves pam_selinux / pam_limits);
+    # omitted on OpenBSD and Alpine where sshd is compiled without PAM.
+    if probe_sshd_option "UsePAM yes"; then
+        SUPPORT_USE_PAM=1
+    fi
+
+    # Only disable GSSAPIAuthentication if sshd was compiled with Kerberos/GSSAPI support
+    if probe_sshd_option "GSSAPIAuthentication no"; then
+        SUPPORT_GSSAPI=1
+    fi
+
+    # VersionAddendum is supported on FreeBSD/Debian/Ubuntu/etc. to strip OS banner info
+    if probe_sshd_option "VersionAddendum none"; then
+        SUPPORT_VERSION_ADDENDUM=1
+    fi
+
+    # OpenSSH 9.8+ built-in per-source IP rate-limiting against brute-force / auth floods
+    if probe_sshd_option "PerSourcePenalties yes"; then
+        SUPPORT_PER_SOURCE_PENALTIES=1
+    fi
+}
+
+# Inspect existing SSH configuration before generating a new one so we preserve
+# active network settings (Port, ListenAddress) and warn about drop-ins or
+# dynamic key commands that replacing sshd_config would bypass.
+detect_existing_settings() {
+    DROPIN_FILES=""
+    HAS_AUTH_KEYS_CMD=0
+
+    # 1. Scan for drop-in files in sshd_config.d/ (e.g. cloud-init or distro defaults).
+    #    The hardened config intentionally omits `Include sshd_config.d/*.conf` so
+    #    stale snippets cannot silently re-enable PasswordAuthentication, so we
+    #    collect them here to warn the operator in the pre-flight summary.
+    _dropin_dir="${SSH_DIR}/sshd_config.d"
+    if [ -d "${_dropin_dir}" ]; then
+        for _df in "${_dropin_dir}"/*.conf; do
+            if [ -f "${_df}" ] && [ -s "${_df}" ]; then
+                DROPIN_FILES="${DROPIN_FILES:+${DROPIN_FILES} }${_df}"
+            fi
+        done
+    fi
+
+    # 2. Check for AuthorizedKeysCommand (used by AWS EC2 Instance Connect, FreeIPA,
+    #    SSSD/LDAP, etc.) so the lockout check can warn if no static key files exist.
+    # shellcheck disable=SC2086
+    for _cf in "${SSHD_CONFIG}" ${DROPIN_FILES}; do
+        if [ -r "${_cf}" ]; then
+            if grep -Eiq '^[[:space:]]*AuthorizedKeysCommand[[:space:]=]+' "${_cf}" 2>/dev/null; then
+                HAS_AUTH_KEYS_CMD=1
+            fi
+        fi
+    done
+
+    # 3. Detect active SSH Port.
+    #    Precedence: explicit CLI flag (-p) > effective config (`sshd -T`) >
+    #    direct file scan (stopping before any `Match` block) > default 22.
+    if [ -n "${CLI_PORT}" ]; then
+        SSH_PORT="${CLI_PORT}"
+        PORT_SOURCE="CLI flag"
+    else
+        _existing_port=""
+        # Prefer `sshd -T` when root because it evaluates Include directives and Port=N syntax accurately
+        if [ "$(id -u)" -eq 0 ] && [ -n "${SSHD_BIN}" ] && [ -r "${SSHD_CONFIG}" ]; then
+            _existing_port=$("${SSHD_BIN}" -T -f "${SSHD_CONFIG}" 2>/dev/null \
+                | awk '$1 == "port" && $2 ~ /^[0-9]+$/ { print $2; exit }' || true)
+        fi
+        # Fallback for non-root dry runs or broken configs: parse sshd_config and drop-ins directly
+        if [ -z "${_existing_port}" ]; then
+            # shellcheck disable=SC2086
+            for _cf in "${SSHD_CONFIG}" ${DROPIN_FILES}; do
+                [ -r "${_cf}" ] || continue
+                _existing_port=$(awk '
+                    /^[[:space:]]*#/ || /^[[:space:]]*$/ { next }
+                    tolower($1) == "match" { exit }
+                    tolower($1) == "port" && $2 ~ /^[0-9]+$/ { print $2; exit }
+                    tolower($1) ~ /^port=[0-9]+$/ { sub(/^[^=]+=/, "", $1); print $1; exit }
+                ' "${_cf}" 2>/dev/null || true)
+                [ -n "${_existing_port}" ] && break
+            done
+        fi
+        if [ -n "${_existing_port}" ]; then
+            SSH_PORT="${_existing_port}"
+            if [ "${SSH_PORT}" = "22" ]; then
+                PORT_SOURCE="existing/default"
+            else
+                PORT_SOURCE="preserved from existing config"
+            fi
+        else
+            SSH_PORT="22"
+            PORT_SOURCE="default"
+        fi
+    fi
+
+    # 4. Detect ListenAddress bindings.
+    #    Precedence: explicit CLI flags (-L) > existing non-wildcard bindings >
+    #    omitted (lets sshd bind dynamically to all available interfaces).
+    if [ -n "${CLI_LISTEN_ADDRS}" ]; then
+        LISTEN_ADDRS="${CLI_LISTEN_ADDRS}"
+        LISTEN_SOURCE="CLI flag"
+    else
+        _found_addrs=""
+        # shellcheck disable=SC2086
+        for _cf in "${SSHD_CONFIG}" ${DROPIN_FILES}; do
+            [ -r "${_cf}" ] || continue
+            _addrs=$(awk '
+                /^[[:space:]]*#/ || /^[[:space:]]*$/ { next }
+                tolower($1) == "listenaddress" && NF >= 2 { print $2 }
+                tolower($1) ~ /^listenaddress=/ { sub(/^[^=]+=/, "", $1); if ($1 != "") print $1 }
+            ' "${_cf}" 2>/dev/null || true)
+            # shellcheck disable=SC2086
+            for _a in ${_addrs}; do
+                _found_addrs="${_found_addrs:+${_found_addrs} }${_a}"
+            done
+        done
+
+        # Omit the redundant wildcard pair "0.0.0.0 ::" so IPv4-only / IPv6-only kernels never fail to bind
+        if [ -n "${_found_addrs}" ]; then
+            if [ "${_found_addrs}" = "0.0.0.0 ::" ] || [ "${_found_addrs}" = ":: 0.0.0.0" ]; then
+                LISTEN_ADDRS=""
+                LISTEN_SOURCE="all available interfaces"
+            else
+                LISTEN_ADDRS="${_found_addrs}"
+                LISTEN_SOURCE="preserved from existing config"
+            fi
+        else
+            LISTEN_ADDRS=""
+            LISTEN_SOURCE="all available interfaces"
+        fi
+    fi
+}
+
+# ==============================================================================
+# Init System & Service Management
+# ==============================================================================
+
+# Auto-detect the host's init/service manager and exact SSH service/socket name
+# so reloads, restarts, status checks, and user-facing command hints match the OS.
+detect_service_cmds() {
+    INIT_SYSTEM="unknown"
+    SVC_NAME="sshd"
+    SSH_SOCKET_ACTIVE=0
+    SSH_SOCKET_UNIT=""
+
+    # 1. OpenBSD rcctl(8)
+    if command -v rcctl >/dev/null 2>&1; then
+        INIT_SYSTEM="rcctl"
+        SVC_NAME="sshd"
+    # 2. Linux systemd (check /run/systemd/system so containers without PID 1 systemd fall through)
+    elif command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+        INIT_SYSTEM="systemd"
+        # RHEL/Fedora/Arch use sshd.service; Debian/Ubuntu use ssh.service
+        if systemctl cat sshd.service >/dev/null 2>&1; then
+            SVC_NAME="sshd"
+        elif systemctl cat ssh.service >/dev/null 2>&1; then
+            SVC_NAME="ssh"
+        else
+            SVC_NAME="sshd"
+        fi
+
+        # Detect systemd socket activation (default on Ubuntu 22.10+ / 24.04+).
+        # Under socket activation, systemd owns the listening socket and overrides
+        # Port/ListenAddress in sshd_config, and ssh.service may be inactive until login.
+        if systemctl is-active --quiet "${SVC_NAME}.socket" 2>/dev/null; then
+            SSH_SOCKET_ACTIVE=1
+            SSH_SOCKET_UNIT="${SVC_NAME}.socket"
+        elif systemctl is-active --quiet ssh.socket 2>/dev/null; then
+            SSH_SOCKET_ACTIVE=1
+            SSH_SOCKET_UNIT="ssh.socket"
+        elif systemctl is-active --quiet sshd.socket 2>/dev/null; then
+            SSH_SOCKET_ACTIVE=1
+            SSH_SOCKET_UNIT="sshd.socket"
+        fi
+    # 3. OpenRC (Alpine, Gentoo)
+    elif command -v rc-service >/dev/null 2>&1; then
+        INIT_SYSTEM="openrc"
+        SVC_NAME="sshd"
+    # 4. FreeBSD / SysVinit service(8)
+    elif command -v service >/dev/null 2>&1; then
+        INIT_SYSTEM="service"
+        if [ -x /etc/rc.d/sshd ] || [ -x /etc/init.d/sshd ]; then
+            SVC_NAME="sshd"
+        elif [ -x /etc/init.d/ssh ]; then
+            SVC_NAME="ssh"
+        else
+            SVC_NAME="sshd"
+        fi
+    # 5. NetBSD / FreeBSD direct rc.d script fallback
+    elif [ -x /etc/rc.d/sshd ]; then
+        INIT_SYSTEM="rcd"
+        SVC_NAME="sshd"
+    fi
+}
+
+# Format the human-readable reload or restart command for prompts and summaries
+svc_cmd_display() {
+    _action="$1" # reload or restart
+    case "${INIT_SYSTEM}" in
+        rcctl)   printf 'rcctl %s %s' "${_action}" "${SVC_NAME}" ;;
+        systemd)
+            if [ "${_action}" = "reload" ]; then
+                printf 'systemctl reload-or-restart %s' "${SVC_NAME}"
+            else
+                printf 'systemctl restart %s' "${SVC_NAME}"
+            fi
+            ;;
+        openrc)  printf 'rc-service %s %s' "${SVC_NAME}" "${_action}" ;;
+        service) printf 'service %s %s' "${SVC_NAME}" "${_action}" ;;
+        rcd)     printf '/etc/rc.d/%s %s' "${SVC_NAME}" "${_action}" ;;
+        *)       printf 'service %s %s' "${SVC_NAME}" "${_action}" ;;
+    esac
+}
+
+# Gracefully reload sshd config without dropping active SSH sessions.
+# Used when only sshd_config changed (no host key changes).
+svc_reload() {
+    case "${INIT_SYSTEM}" in
+        rcctl)   rcctl reload "${SVC_NAME}" ;;
+        systemd)
+            if [ "${SSH_SOCKET_ACTIVE}" -eq 1 ]; then
+                # Reload service if active; otherwise refresh the socket unit for new connections
+                if systemctl is-active --quiet "${SVC_NAME}.service" 2>/dev/null; then
+                    systemctl reload-or-restart "${SVC_NAME}.service"
+                else
+                    systemctl reload-or-restart "${SSH_SOCKET_UNIT}"
+                fi
+            else
+                systemctl reload-or-restart "${SVC_NAME}"
+            fi
+            ;;
+        openrc)  rc-service "${SVC_NAME}" reload ;;
+        service) service "${SVC_NAME}" reload ;;
+        rcd)     /etc/rc.d/"${SVC_NAME}" reload ;;
+        *)       service "${SVC_NAME}" reload ;;
+    esac
+}
+
+# Fully restart sshd so newly generated/restored host keys are loaded by the daemon.
+# Existing established SSH sessions stay alive (they run in forked child processes).
+svc_restart() {
+    case "${INIT_SYSTEM}" in
+        rcctl)   rcctl restart "${SVC_NAME}" ;;
+        systemd)
+            if [ "${SSH_SOCKET_ACTIVE}" -eq 1 ]; then
+                systemctl restart "${SSH_SOCKET_UNIT}"
+                if systemctl is-active --quiet "${SVC_NAME}.service" 2>/dev/null; then
+                    systemctl restart "${SVC_NAME}.service"
+                fi
+            else
+                systemctl restart "${SVC_NAME}"
+            fi
+            ;;
+        openrc)  rc-service "${SVC_NAME}" restart ;;
+        service) service "${SVC_NAME}" restart ;;
+        rcd)     /etc/rc.d/"${SVC_NAME}" restart ;;
+        *)       service "${SVC_NAME}" restart ;;
+    esac
+}
+
+# Query current sshd service/socket health after applying changes
+svc_check() {
+    case "${INIT_SYSTEM}" in
+        rcctl)   rcctl check "${SVC_NAME}" ;;
+        systemd)
+            if [ "${SSH_SOCKET_ACTIVE}" -eq 1 ]; then
+                systemctl is-active "${SSH_SOCKET_UNIT}"
+            else
+                systemctl is-active "${SVC_NAME}"
+            fi
+            ;;
+        openrc)  rc-service "${SVC_NAME}" status ;;
+        service) service "${SVC_NAME}" status ;;
+        rcd)     /etc/rc.d/"${SVC_NAME}" status ;;
+        *)       return 0 ;;
+    esac
+}
+
+# ==============================================================================
+# Cryptographic Algorithm Probing (DRY & POSIX-safe)
+# ==============================================================================
+
+# Intersect an ordered space-separated preferred list ($1) with the newline-separated
+# algorithms supported by this host's OpenSSH (`ssh -Q`, $2), returning a comma-
+# separated list preserving preference order.
+filter_algorithms() {
+    _preferred="$1"
+    _supported="$2"
+    _selected=""
+    if [ -n "${_supported}" ]; then
+        # shellcheck disable=SC2086
+        for _alg in ${_preferred}; do
+            if printf '%s\n' "${_supported}" | grep -Fqx -- "${_alg}"; then
+                _selected="${_selected:+${_selected},}${_alg}"
+            fi
+        done
+    fi
+    printf '%s' "${_selected}"
+}
+
+# Verify an existing ML-DSA-44+Ed25519 hybrid host key exists and matches the
+# active OpenSSH wire algorithm name (distinguishing e.g. experimental
+# ssh-mldsa44-ed25519@openssh.com keys from final ssh-mldsa44-ed25519 keys).
+mldsa_host_key_valid() {
+    _kpath="${HOSTKEY_DIR}/ssh_host_mldsa44_ed25519_key"
+    [ -f "${_kpath}" ] || return 1
+    if [ -r "${_kpath}.pub" ]; then
+        _ktype=$(awk 'NF >= 1 { print $1; exit }' "${_kpath}.pub" 2>/dev/null || true)
+        if [ -n "${_ktype}" ] && [ "${_ktype}" != "${MLDSA_KEY_ALG}" ]; then
+            return 1
+        fi
+    fi
+    return 0
+}
+
+# Generate a post-quantum ML-DSA-44+Ed25519 hybrid host key across OpenSSH 10.4-10.6+.
+# Tries the probed keygen type first, then falls back between the short name
+# (`mldsa44-ed25519`) and full wire name to accommodate OpenSSH naming changes.
+generate_mldsa_host_key() {
+    _out_path="$1"
+    if ssh-keygen -q -t "${MLDSA_KEYGEN_TYPE}" -f "${_out_path}" -N "" 2>/dev/null; then
+        return 0
+    fi
+    if [ "${MLDSA_KEYGEN_TYPE}" != "mldsa44-ed25519" ]; then
+        if ssh-keygen -q -t mldsa44-ed25519 -f "${_out_path}" -N "" 2>/dev/null; then
+            return 0
+        fi
+    elif [ -n "${MLDSA_KEY_ALG}" ] && [ "${MLDSA_KEY_ALG}" != "${MLDSA_KEYGEN_TYPE}" ]; then
+        if ssh-keygen -q -t "${MLDSA_KEY_ALG}" -f "${_out_path}" -N "" 2>/dev/null; then
+            return 0
+        fi
+    fi
+    return 1
+}
+
+# Remove an exact token ($2) from a comma-separated algorithm list ($1).
+# Used to strip ML-DSA from HostKeyAlgorithms cleanly if ssh-keygen cannot create it.
+strip_algorithm_token() {
+    _csv="$1"
+    _drop="$2"
+    _res=""
+    _old_ifs="${IFS}"
+    IFS=","
+    # shellcheck disable=SC2086
+    for _tok in ${_csv}; do
+        [ "${_tok}" = "${_drop}" ] && continue
+        _res="${_res:+${_res},}${_tok}"
+    done
+    IFS="${_old_ifs}"
+    printf '%s' "${_res}"
+}
+
+# Probe the local OpenSSH client (`ssh -Q`) to select the strongest mutually
+# supported KEX, HostKeyAlgorithms, Ciphers, and MACs without hardcoding algorithms
+# that an older OpenSSH build would reject. Falls back to safe defaults if `ssh`
+# is not installed alongside `sshd`.
+detect_crypto_algorithms() {
+    _has_ssh=0
+    command -v ssh >/dev/null 2>&1 && _has_ssh=1
+
+    # 1. Key Exchange (KEX) Algorithms
+    #    - Default: Post-quantum hybrid only (ML-KEM-768+X25519 / sntrup761+X25519)
+    #      when supported, protecting recorded traffic against future quantum decryption.
+    #    - With --compat-kex: appends classical Curve25519 & 4096/8192-bit DH fallbacks
+    #      for legacy clients (OpenSSH < 8.5, older PuTTY/Dropbear/libssh).
+    #    - Automatically falls back to classical KEX on OpenSSH versions without PQ KEX.
+    _pref_kex_pq="mlkem768x25519-sha256 sntrup761x25519-sha512 sntrup761x25519-sha512@openssh.com"
+    _pref_kex_cl="curve25519-sha256 curve25519-sha256@libssh.org diffie-hellman-group16-sha512 diffie-hellman-group18-sha512"
+    if [ "${_has_ssh}" -eq 1 ]; then
+        _sup_kex=$(ssh -Q kex 2>/dev/null || true)
+        _pq_kex=$(filter_algorithms "${_pref_kex_pq}" "${_sup_kex}")
+        _cl_kex=$(filter_algorithms "${_pref_kex_cl}" "${_sup_kex}")
+        if [ "${COMPAT_KEX}" -eq 1 ]; then
+            KEX_ALGORITHMS="${_pq_kex}${_pq_kex:+${_cl_kex:+,}}${_cl_kex}"
+            if [ -n "${_pq_kex}" ]; then
+                KEX_MODE="PQ + classical (--compat-kex)"
+            else
+                KEX_MODE="classical (--compat-kex, no PQ KEX supported)"
+            fi
+        elif [ -n "${_pq_kex}" ]; then
+            KEX_ALGORITHMS="${_pq_kex}"
+            KEX_MODE="post-quantum only (default)"
+        else
+            KEX_ALGORITHMS="${_cl_kex}"
+            KEX_MODE="classical fallback (no PQ KEX supported)"
+        fi
+    fi
+    if [ -z "${KEX_ALGORITHMS}" ]; then
+        KEX_ALGORITHMS="curve25519-sha256,curve25519-sha256@libssh.org,diffie-hellman-group16-sha512,diffie-hellman-group18-sha512"
+        KEX_MODE="classical fallback (ssh -Q unavailable)"
+    fi
+
+    # 2. HostKeyAlgorithms (Post-Quantum ML-DSA-44+Ed25519 -> Ed25519 -> RSA SHA-2)
+    #    Excludes SHA-1 `ssh-rsa`, DSA, and NIST ECDSA curves.
+    #    Note: Fall back to `ssh -Q sig` (NOT `ssh -Q key`) on OpenSSH 8.0-8.6 because
+    #    `ssh -Q key` omits signature-only algorithms like rsa-sha2-512/rsa-sha2-256.
+    _pref_hka="ssh-mldsa44-ed25519 ssh-mldsa44-ed25519@openssh.com ssh-ed25519 rsa-sha2-512 rsa-sha2-256"
+    if [ "${_has_ssh}" -eq 1 ]; then
+        _sup_hka=$(ssh -Q HostKeyAlgorithms 2>/dev/null || ssh -Q sig 2>/dev/null || true)
+        HOSTKEY_ALGORITHMS=$(filter_algorithms "${_pref_hka}" "${_sup_hka}")
+    fi
+    if [ -z "${HOSTKEY_ALGORITHMS}" ]; then
+        HOSTKEY_ALGORITHMS="ssh-ed25519,rsa-sha2-512,rsa-sha2-256"
+    fi
+
+    # Record whether this OpenSSH build supports ML-DSA-44+Ed25519 host keys and
+    # capture both its wire algorithm name and the matching `ssh-keygen -t` argument.
+    case ",${HOSTKEY_ALGORITHMS}," in
+        *,ssh-mldsa44-ed25519,*)
+            SUPPORT_MLDSA_HOSTKEY=1
+            MLDSA_KEY_ALG="ssh-mldsa44-ed25519"
+            MLDSA_KEYGEN_TYPE="mldsa44-ed25519"
+            ;;
+        *,ssh-mldsa44-ed25519@openssh.com,*)
+            SUPPORT_MLDSA_HOSTKEY=1
+            MLDSA_KEY_ALG="ssh-mldsa44-ed25519@openssh.com"
+            MLDSA_KEYGEN_TYPE="ssh-mldsa44-ed25519@openssh.com"
+            ;;
+    esac
+
+    # 3. Ciphers (AEAD-first; AES-256-GCM ahead of ChaCha20-Poly1305)
+    #    Prioritizing aes256-gcm@openssh.com leverages AES-NI and avoids Terrapin
+    #    (CVE-2023-48795) even with unpatched peers. Under --strict-terrapin or
+    #    kernel FIPS mode, chacha20-poly1305@openssh.com is omitted entirely.
+    #    Legacy CBC, RC4, and 3DES ciphers are never included.
+    if [ "${STRICT_TERRAPIN}" -eq 1 ] || [ "${FIPS_MODE}" -eq 1 ]; then
+        _pref_ciphers="aes256-gcm@openssh.com aes128-gcm@openssh.com aes256-ctr aes192-ctr aes128-ctr"
+    else
+        _pref_ciphers="aes256-gcm@openssh.com chacha20-poly1305@openssh.com aes128-gcm@openssh.com aes256-ctr aes192-ctr aes128-ctr"
+    fi
+    if [ "${_has_ssh}" -eq 1 ]; then
+        _sup_ciphers=$(ssh -Q cipher 2>/dev/null || true)
+        CIPHERS=$(filter_algorithms "${_pref_ciphers}" "${_sup_ciphers}")
+    fi
+    if [ -z "${CIPHERS}" ]; then
+        if [ "${STRICT_TERRAPIN}" -eq 1 ] || [ "${FIPS_MODE}" -eq 1 ]; then
+            CIPHERS="aes256-gcm@openssh.com,aes128-gcm@openssh.com,aes256-ctr,aes192-ctr,aes128-ctr"
+        else
+            CIPHERS="aes256-gcm@openssh.com,chacha20-poly1305@openssh.com,aes128-gcm@openssh.com,aes256-ctr,aes192-ctr,aes128-ctr"
+        fi
+    fi
+
+    # 4. MACs (Encrypt-then-MAC only; used with non-AEAD AES-CTR ciphers)
+    #    Restricting to *-etm@openssh.com prevents plaintext-recovery / MAC-before-encrypt
+    #    weaknesses (and excludes MD5/SHA-1). UMAC-128 is omitted under FIPS mode.
+    if [ "${FIPS_MODE}" -eq 1 ]; then
+        _pref_macs="hmac-sha2-512-etm@openssh.com hmac-sha2-256-etm@openssh.com"
+    else
+        _pref_macs="hmac-sha2-512-etm@openssh.com hmac-sha2-256-etm@openssh.com umac-128-etm@openssh.com"
+    fi
+    if [ "${_has_ssh}" -eq 1 ]; then
+        _sup_macs=$(ssh -Q mac 2>/dev/null || true)
+        MACS=$(filter_algorithms "${_pref_macs}" "${_sup_macs}")
+    fi
+    if [ -z "${MACS}" ]; then
+        if [ "${FIPS_MODE}" -eq 1 ]; then
+            MACS="hmac-sha2-512-etm@openssh.com,hmac-sha2-256-etm@openssh.com"
+        else
+            MACS="hmac-sha2-512-etm@openssh.com,hmac-sha2-256-etm@openssh.com,umac-128-etm@openssh.com"
+        fi
+    fi
+}
+
+# ==============================================================================
+# User, Group, and Authorized Key Lockout Prevention
+# ==============================================================================
+
+# Verify a group exists on the system (preferring NSS/getent so LDAP/SSSD groups
+# are recognized). Fails closed (returns 1) if lookup is unavailable.
+group_exists() {
+    _grp="$1"
+    if command -v getent >/dev/null 2>&1; then
+        getent group "${_grp}" >/dev/null 2>&1
+        return $?
+    elif [ -r /etc/group ]; then
+        awk -F: -v g="${_grp}" '$1 == g { found=1; exit } END { exit !found }' /etc/group
+        return $?
+    fi
+    return 1
+}
+
+# Check whether user ($1) belongs to group ($2) via `id -Gn` (covers both primary
+# and supplementary groups across local/NSS accounts). Fails closed.
+user_in_group() {
+    _usr="$1"
+    _grp="$2"
+    if command -v id >/dev/null 2>&1; then
+        _ugrps=$(id -Gn "${_usr}" 2>/dev/null || true)
+        # shellcheck disable=SC2086
+        for _g in ${_ugrps}; do
+            if [ "${_g}" = "${_grp}" ]; then
+                return 0
+            fi
+        done
+    fi
+    return 1
+}
+
+# Return 0 only if an authorized_keys file exists, is readable, is non-empty,
+# and contains at least one active (non-blank, non-comment) line.
+file_has_ssh_keys() {
+    _kf="$1"
+    [ -f "${_kf}" ] && [ -r "${_kf}" ] && [ -s "${_kf}" ] \
+        && grep -Eq '^[[:space:]]*[^#[:space:]]' "${_kf}" 2>/dev/null
+}
+
+# Append word ($2) to a space-separated list ($1) only if not already present
+append_unique_word() {
+    _list="$1"
+    _word="$2"
+    case " ${_list} " in
+        *" ${_word} "*) printf '%s' "${_list}" ;;
+        *) printf '%s' "${_list:+${_list} }${_word}" ;;
+    esac
+}
+
+# Inspect a single regular user ($1) and home directory ($2) for authorized SSH
+# keys, updating KEYED_REGULAR_USERS, KEYED_ADMIN_USERS, KEYED_GROUP_USERS, and
+# HAS_AUTH_KEYS2. Returns 0 if at least one active key was found, 1 otherwise.
+inspect_user_ssh_keys() {
+    _iu_user="$1"
+    _iu_home="$2"
+    _iu_has_key=0
+
+    if file_has_ssh_keys "${_iu_home}/.ssh/authorized_keys"; then
+        _iu_has_key=1
+    fi
+    if file_has_ssh_keys "${_iu_home}/.ssh/authorized_keys2"; then
+        _iu_has_key=1
+        HAS_AUTH_KEYS2=1
+    fi
+
+    if [ "${_iu_has_key}" -eq 1 ]; then
+        KEYED_REGULAR_USERS=$(append_unique_word "${KEYED_REGULAR_USERS}" "${_iu_user}")
+
+        if user_in_group "${_iu_user}" "wheel" \
+            || user_in_group "${_iu_user}" "sudo" \
+            || user_in_group "${_iu_user}" "admin"; then
+            KEYED_ADMIN_USERS=$(append_unique_word "${KEYED_ADMIN_USERS}" "${_iu_user}")
+        fi
+
+        if [ -n "${ALLOW_GROUP}" ] && user_in_group "${_iu_user}" "${ALLOW_GROUP}"; then
+            KEYED_GROUP_USERS=$(append_unique_word "${KEYED_GROUP_USERS}" "${_iu_user}")
+        fi
+        return 0
+    fi
+    return 1
+}
+
+# Multi-stage lockout prevention gate. Because hardening disables passwords and
+# (by default) root login, this verifies that at least one usable public key is
+# provisioned on the host—and that any `--allow-group` restriction still permits
+# at least one keyed user—before allowing any live changes.
+check_ssh_keys() {
+    _regular_key_found=0
+    _root_key_found=0
+    _unreadable_homes=0
+    KEYED_REGULAR_USERS=""
+    KEYED_ADMIN_USERS=""
+    KEYED_GROUP_USERS=""
+
+    # 1. Inspect root's authorized_keys (resolve root's real home dir from NSS/passwd
+    #    rather than assuming /root, e.g. on BSD or custom setups).
+    _root_homedir="/root"
+    if command -v getent >/dev/null 2>&1; then
+        _root_pwd=$(getent passwd root 2>/dev/null | head -n 1 || true)
+    elif [ -r /etc/passwd ]; then
+        _root_pwd=$(awk -F: '$1 == "root" { print; exit }' /etc/passwd 2>/dev/null || true)
+    else
+        _root_pwd=""
+    fi
+    if [ -n "${_root_pwd}" ]; then
+        _rh=$(printf '%s\n' "${_root_pwd}" | cut -d: -f6)
+        [ -n "${_rh}" ] && _root_homedir="${_rh}"
+    fi
+
+    if file_has_ssh_keys "${_root_homedir}/.ssh/authorized_keys"; then
+        _root_key_found=1
+    fi
+    # Track legacy authorized_keys2 so we preserve it in AuthorizedKeysFile if used
+    if file_has_ssh_keys "${_root_homedir}/.ssh/authorized_keys2"; then
+        _root_key_found=1
+        HAS_AUTH_KEYS2=1
+    fi
+    # Count root toward AllowGroups validation only when root key login is explicitly permitted
+    if [ "${_root_key_found}" -eq 1 ] && [ -n "${ALLOW_GROUP}" ]; then
+        if [ "${PERMIT_ROOT_LOGIN}" = "prohibit-password" ] || [ "${ALLOW_ROOT_ONLY}" -eq 1 ]; then
+            if user_in_group "root" "${ALLOW_GROUP}"; then
+                KEYED_GROUP_USERS=$(append_unique_word "${KEYED_GROUP_USERS}" "root")
+            fi
+        fi
+    fi
+
+    # 2. Scan user database for regular login accounts with SSH keys.
+    #    Prefer `getent passwd` (captures LDAP/SSSD/NSS accounts), falling back to /etc/passwd.
+    _passwd_source=""
+    if command -v getent >/dev/null 2>&1; then
+        _scratch=$(get_scratch_tmp_dir)
+        PASSWD_TMP=$(make_temp_file "${_scratch}" "sshd_passwd")
+        if getent passwd > "${PASSWD_TMP}" 2>/dev/null && [ -s "${PASSWD_TMP}" ]; then
+            _passwd_source="${PASSWD_TMP}"
+        fi
+    fi
+    if [ -z "${_passwd_source}" ] && [ -r /etc/passwd ]; then
+        _passwd_source="/etc/passwd"
+    fi
+
+    if [ -n "${_passwd_source}" ]; then
+        while IFS=: read -r _username _ _uid _ _ _homedir _shell; do
+            # Skip malformed entries, system/service UIDs (< 500), and nobody (65534)
+            case "${_uid}" in
+                ''|*[!0-9]*) continue ;;
+            esac
+            [ "${_uid}" -lt 500 ] && continue
+            [ "${_uid}" -eq 65534 ] && continue
+
+            # Skip accounts whose login shell prevents interactive SSH login
+            case "${_shell}" in
+                */nologin|*/false|/sbin/nologin|/usr/sbin/nologin) continue ;;
+            esac
+
+            [ -d "${_homedir}" ] || continue
+            # Track unreadable ~/.ssh dirs (common during non-root --dry-run)
+            if [ ! -r "${_homedir}/.ssh" ] && [ -e "${_homedir}/.ssh" ]; then
+                _unreadable_homes=$((_unreadable_homes + 1))
+                continue
+            fi
+
+            if inspect_user_ssh_keys "${_username}" "${_homedir}"; then
+                _regular_key_found=1
+            fi
+        done < "${_passwd_source}"
+    fi
+
+    # 3. Fallback scan of /home/* and /usr/home/* (FreeBSD) if the passwd scan found
+    #    nothing (e.g. restricted NSS or directory-backed users not listed by getent).
+    if [ "${_regular_key_found}" -eq 0 ]; then
+        for _hdir in /home/* /usr/home/*; do
+            [ -d "${_hdir}" ] || continue
+            _uname="${_hdir##*/}"
+            if inspect_user_ssh_keys "${_uname}" "${_hdir}"; then
+                _regular_key_found=1
+            fi
+        done
+    fi
+
+    # Choose the best candidate username for the post-apply verification ssh command
+    if [ -n "${KEYED_GROUP_USERS}" ]; then
+        PRIMARY_TEST_USER=$(printf '%s\n' "${KEYED_GROUP_USERS}" | awk '{print $1}')
+    elif [ -n "${KEYED_ADMIN_USERS}" ]; then
+        PRIMARY_TEST_USER=$(printf '%s\n' "${KEYED_ADMIN_USERS}" | awk '{print $1}')
+    elif [ -n "${KEYED_REGULAR_USERS}" ]; then
+        PRIMARY_TEST_USER=$(printf '%s\n' "${KEYED_REGULAR_USERS}" | awk '{print $1}')
+    elif [ "${_root_key_found}" -eq 1 ]; then
+        PRIMARY_TEST_USER="root"
+    else
+        PRIMARY_TEST_USER="<user>"
+    fi
+
+    # 4. Group Restriction Safety Gate (-g / --allow-group)
+    #    Abort on live runs if the group does not exist OR has zero keyed members.
+    if [ -n "${ALLOW_GROUP}" ]; then
+        if ! group_exists "${ALLOW_GROUP}"; then
+            log_err "Specified group '${ALLOW_GROUP}' does not exist on this system."
+            log_err "Applying 'AllowGroups ${ALLOW_GROUP}' would immediately lock out all users."
+            if [ "${DRY_RUN}" -eq 0 ]; then
+                exit 1
+            fi
+        elif [ -z "${KEYED_GROUP_USERS}" ]; then
+            if [ "${DRY_RUN}" -eq 1 ] && [ "$(id -u)" -ne 0 ]; then
+                log_warn "Group '${ALLOW_GROUP}' exists, but no readable SSH key was found as non-root (run dry-run as root to fully verify)."
+            else
+                log_err "Group '${ALLOW_GROUP}' exists, but NO user in '${ALLOW_GROUP}' has an authorized SSH key."
+                log_err "Applying 'AllowGroups ${ALLOW_GROUP}' would result in a total SSH lockout."
+                if [ "${DRY_RUN}" -eq 0 ]; then
+                    exit 1
+                fi
+            fi
+        else
+            log_ok "Group restriction validated: keyed user(s) in '${ALLOW_GROUP}': ${KEYED_GROUP_USERS}"
+        fi
+    fi
+
+    # 5. Lockout Evaluation Decision Tree:
+    #    - Regular user key(s) found -> safe to proceed (warn if none in wheel/sudo/admin).
+    #    - Only root has keys        -> require --allow-root-only, --permit-root-login, or
+    #                                   explicit interactive confirmation to allow key-only root.
+    #    - AuthorizedKeysCommand     -> warn that replacing sshd_config drops it; require confirm.
+    #    - No keys found anywhere    -> abort live runs to prevent guaranteed lockout.
+    if [ "${_regular_key_found}" -gt 0 ]; then
+        if [ -n "${KEYED_ADMIN_USERS}" ]; then
+            log_ok "SSH keys detected for admin user(s): ${KEYED_ADMIN_USERS}"
+        else
+            log_ok "SSH keys detected for regular user(s): ${KEYED_REGULAR_USERS}"
+            log_warn "No keyed user detected in wheel/sudo/admin; confirm you can elevate to root before closing this session."
+        fi
+    elif [ "${_root_key_found}" -gt 0 ]; then
+        log_warn "Authorized SSH keys found ONLY for the root user."
+        log_warn "Standard hardening sets 'PermitRootLogin no' and 'PasswordAuthentication no', which would lock you out."
+        if [ "${ALLOW_ROOT_ONLY}" -eq 1 ] || [ "${PERMIT_ROOT_LOGIN}" = "prohibit-password" ]; then
+            PERMIT_ROOT_LOGIN="prohibit-password"
+            log_info "Setting 'PermitRootLogin prohibit-password' (key-based root login enabled, passwords disabled)."
+        elif [ "${ASSUME_YES}" -eq 1 ]; then
+            log_err "Aborting non-interactive run to prevent lockout. Pass --allow-root-only or --permit-root-login."
+            exit 1
+        elif [ "${DRY_RUN}" -eq 0 ]; then
+            if confirm "Configure key-based root login ('PermitRootLogin prohibit-password')?"; then
+                PERMIT_ROOT_LOGIN="prohibit-password"
+                log_ok "Proceeding with 'PermitRootLogin prohibit-password'."
+            else
+                log_err "Aborted by user."
+                exit 1
+            fi
+        fi
+    elif [ "${HAS_AUTH_KEYS_CMD}" -eq 1 ]; then
+        log_warn "No static authorized_keys files found, but AuthorizedKeysCommand was detected in existing config."
+        log_warn "Replacing ${SSHD_CONFIG} removes AuthorizedKeysCommand unless you add it back manually."
+        if [ "${DRY_RUN}" -eq 0 ]; then
+            if [ "${ASSUME_YES}" -eq 1 ]; then
+                log_err "Aborting non-interactive run to prevent locking out AuthorizedKeysCommand-managed users."
+                exit 1
+            fi
+            if ! confirm "Proceed anyway without static authorized_keys?"; then
+                log_err "Aborted by user."
+                exit 1
+            fi
+        fi
+    else
+        if [ "${DRY_RUN}" -eq 1 ] && [ "$(id -u)" -ne 0 ]; then
+            log_warn "No readable authorized_keys files found (running dry-run as non-root; ${_unreadable_homes} home(s) unreadable)."
+        else
+            log_err "No populated authorized_keys files found on this system."
+            log_err "Disabling PasswordAuthentication and PermitRootLogin now would lock you out."
+            log_err "Install an SSH public key (e.g. ssh-copy-id) before running this script."
+            if [ "${DRY_RUN}" -eq 0 ]; then
+                exit 1
+            fi
+        fi
+    fi
+}
+
+# ==============================================================================
+# Configuration Generation
+# ==============================================================================
+
+# Render the complete hardened sshd_config to target file ($1).
+# Optional $2 (_preview_mode=1) is used during --dry-run and pre-flight --diff
+# so planned HostKey lines appear in the preview even before new keys exist on disk.
+# Note: Intentionally omits `Include sshd_config.d/*.conf` so vendor/cloud-init
+# snippets cannot silently re-enable PasswordAuthentication or weaker settings.
+generate_config_file() {
+    _target_file="$1"
+    _preview_mode="${2:-0}"
+
+    # Network & listening: preserve/apply chosen Port, allow both IPv4 & IPv6,
+    # and emit ListenAddress only when explicitly configured (avoiding single-stack bind errors).
+    cat << EOF > "${_target_file}"
+# ==============================================================================
+# Hardened OpenSSH Daemon Configuration
+# Generated by ${SCRIPT_NAME} v${SCRIPT_VERSION} on: ${TIMESTAMP}
+# ==============================================================================
+
+# Network & Listening
+Port ${SSH_PORT}
+AddressFamily any
+EOF
+
+    if [ -n "${LISTEN_ADDRS}" ]; then
+        # shellcheck disable=SC2086
+        for _addr in ${LISTEN_ADDRS}; do
+            printf 'ListenAddress %s\n' "${_addr}" >> "${_target_file}"
+        done
+    fi
+
+    # Host keys: explicitly load only ML-DSA-44+Ed25519 (when supported & present),
+    # Ed25519, and 4096-bit RSA—implicitly disabling legacy DSA and NIST ECDSA host keys.
+    # During live generation (_preview_mode=0), only keys actually on disk are referenced
+    # so `sshd -t` never fails on a missing key file.
+    if [ "${SUPPORT_MLDSA_HOSTKEY}" -eq 1 ]; then
+        printf '\n# Host Keys (ML-DSA-44+Ed25519, Ed25519, and 4096-bit RSA)\n' >> "${_target_file}"
+    else
+        printf '\n# Host Keys (Ed25519 and 4096-bit RSA only)\n' >> "${_target_file}"
+    fi
+    if [ "${SUPPORT_MLDSA_HOSTKEY}" -eq 1 ]; then
+        if [ "${_preview_mode}" -eq 1 ] || mldsa_host_key_valid; then
+            printf 'HostKey %s/ssh_host_mldsa44_ed25519_key\n' "${HOSTKEY_DIR}" >> "${_target_file}"
+        fi
+    fi
+    _wrote_classic_hk=0
+    if [ -f "${HOSTKEY_DIR}/ssh_host_ed25519_key" ] \
+        || { [ "${_preview_mode}" -eq 1 ] && [ "${REGEN_KEYS}" = "yes" ]; }; then
+        printf 'HostKey %s/ssh_host_ed25519_key\n' "${HOSTKEY_DIR}" >> "${_target_file}"
+        _wrote_classic_hk=1
+    fi
+    if [ -f "${HOSTKEY_DIR}/ssh_host_rsa_key" ] \
+        || { [ "${_preview_mode}" -eq 1 ] && [ "${REGEN_KEYS}" = "yes" ]; }; then
+        printf 'HostKey %s/ssh_host_rsa_key\n' "${HOSTKEY_DIR}" >> "${_target_file}"
+        _wrote_classic_hk=1
+    fi
+    # If neither classical key exists yet (e.g. fresh host preview), include both defaults
+    if [ "${_wrote_classic_hk}" -eq 0 ]; then
+        printf 'HostKey %s/ssh_host_ed25519_key\n' "${HOSTKEY_DIR}" >> "${_target_file}"
+        printf 'HostKey %s/ssh_host_rsa_key\n' "${HOSTKEY_DIR}" >> "${_target_file}"
+    fi
+
+    # Default PermitRootLogin to "no" unless explicitly unlocked via CLI/prompt;
+    # include authorized_keys2 only if check_ssh_keys() detected users relying on it.
+    _root_login_setting="${PERMIT_ROOT_LOGIN:-no}"
+    if [ "${HAS_AUTH_KEYS2}" -eq 1 ]; then
+        _auth_keys_file=".ssh/authorized_keys .ssh/authorized_keys2"
+    else
+        _auth_keys_file=".ssh/authorized_keys"
+    fi
+
+    # Logging & Authentication:
+    # - VERBOSE logging records public key fingerprints for audit trails.
+    # - LoginGraceTime 30s / MaxAuthTries 3 curb slow-loris and brute-force attempts.
+    # - AuthenticationMethods publickey + PasswordAuthentication no + KbdInteractive no
+    #   enforce key-only logins and block password/rhosts/hostbased fallbacks.
+    # - StrictModes yes rejects world/group-writable ~/.ssh files and directories.
+    cat << EOF >> "${_target_file}"
+
+# Logging
+# LogLevel VERBOSE logs the public key fingerprint on login for auditing
+SyslogFacility AUTH
+LogLevel VERBOSE
+PrintLastLog yes
+
+# Authentication & Access Control
+LoginGraceTime 30s
+PermitRootLogin ${_root_login_setting}
+StrictModes yes
+MaxAuthTries 3
+MaxSessions ${MAX_SESSIONS}
+AuthenticationMethods publickey
+PubkeyAuthentication yes
+AuthorizedKeysFile ${_auth_keys_file}
+
+# Disable Legacy & Password Authentication
+PasswordAuthentication no
+PermitEmptyPasswords no
+${KBD_KEYWORD} no
+HostbasedAuthentication no
+IgnoreUserKnownHosts yes
+IgnoreRhosts yes
+EOF
+
+    # Platform-probed auth directives (only written when supported by local sshd)
+    if [ "${SUPPORT_GSSAPI}" -eq 1 ]; then
+        printf 'GSSAPIAuthentication no\n' >> "${_target_file}"
+    fi
+    if [ "${SUPPORT_USE_PAM}" -eq 1 ]; then
+        printf 'UsePAM yes\n' >> "${_target_file}"
+    fi
+
+    # Forwarding & Environment Hardening:
+    # - Disable tunneling, socket/X11 forwarding, and GatewayPorts to limit lateral movement
+    #   (TCP and agent forwarding stay off unless explicitly opted in via CLI flags).
+    # - PermitUserEnvironment no prevents ~/.ssh/environment from injecting LD_PRELOAD/PATH.
+    # - Compression no mitigates compression side-channel / memory-exhaustion vectors.
+    # - TCPKeepAlive no relies on encrypted ClientAlive probes instead of spoofable TCP keepalives.
+    cat << EOF >> "${_target_file}"
+
+# Forwarding & Environment Hardening
+AllowAgentForwarding ${ALLOW_AGENT_FORWARDING}
+AllowTcpForwarding ${ALLOW_TCP_FORWARDING}
+AllowStreamLocalForwarding no
+GatewayPorts no
+PermitTunnel no
+X11Forwarding no
+PermitTTY yes
+PermitUserEnvironment no
+Compression no
+TCPKeepAlive no
+EOF
+
+    # Strip OS/distro banner suffix (e.g. "Ubuntu-3ubuntu13") when supported
+    if [ "${SUPPORT_VERSION_ADDENDUM}" -eq 1 ]; then
+        printf 'VersionAddendum none\n' >> "${_target_file}"
+    fi
+
+    # Keepalives & Connection Throttling:
+    # - ClientAliveInterval 300 * ClientAliveCountMax 2 = disconnect unresponsive clients after 10 min.
+    # - MaxStartups 10:30:60 begins probabilistically dropping unauthenticated handshakes above 10
+    #   concurrent connections (30% drop rate, scaling to 100% at 60) to mitigate connection floods.
+    # - UseDNS no avoids reverse-DNS delays and DNS spoofing exposure during login.
+    cat << EOF >> "${_target_file}"
+
+# Connection Keepalive & Session Throttling
+ClientAliveInterval 300
+ClientAliveCountMax 2
+MaxStartups 10:30:60
+UseDNS no
+EOF
+
+    # Enable OpenSSH 9.8+ adaptive per-source IP penalties for auth failures / protocol abuse
+    if [ "${SUPPORT_PER_SOURCE_PENALTIES}" -eq 1 ]; then
+        printf 'PerSourcePenalties yes\n' >> "${_target_file}"
+    fi
+
+    # SFTP & Probed Cryptographic Suites:
+    # - `internal-sftp` runs inside sshd (no external sftp-server binary needed, chroot-safe)
+    #   with `-l VERBOSE` so file transfers are recorded in syslog.
+    # - Algorithm directives use the host-probed lists from detect_crypto_algorithms().
+    cat << EOF >> "${_target_file}"
+
+# In-process SFTP Subsystem with Verbose Audit Logging
+Subsystem sftp internal-sftp -l VERBOSE
+
+# Cryptographic Algorithms
+HostKeyAlgorithms ${HOSTKEY_ALGORITHMS}
+KexAlgorithms ${KEX_ALGORITHMS}
+Ciphers ${CIPHERS}
+MACs ${MACS}
+EOF
+
+    # Optional AllowGroups restriction (validated earlier by check_ssh_keys)
+    if [ -n "${ALLOW_GROUP}" ]; then
+        cat << EOF >> "${_target_file}"
+
+# Access Restriction
+AllowGroups ${ALLOW_GROUP}
+EOF
+    fi
+
+    # Enforce root/owner-only read/write permissions on the staged configuration file
+    chmod 600 "${_target_file}"
+}
+
+# ==============================================================================
+# Backup, Restore & Rollback Helpers
+# ==============================================================================
+
+# Reapply default SELinux file labels (e.g. `etc_t` / `sshd_key_t`) on RHEL,
+# Rocky, AlmaLinux, and Fedora after copying or atomically moving files into
+# /etc/ssh so SELinux enforcing mode never blocks sshd from reading them.
+restore_selinux_context() {
+    if command -v restorecon >/dev/null 2>&1; then
+        restorecon -F "$@" 2>/dev/null || true
+    fi
+}
+
+# Restore every host key (private & public) backed up under timestamp ($1)
+# from BACKUP_DIR back into HOSTKEY_DIR with strict permissions (0600 private,
+# 0644 public), root ownership, and restored SELinux contexts.
+restore_host_keys_from_timestamp() {
+    _ts="$1"
+    _restored_any=0
+    for _key in "${BACKUP_DIR}"/ssh_host_*.bak."${_ts}"; do
+        [ -f "${_key}" ] || continue
+        _orig="${_key##*/}"
+        _orig="${_orig%.bak."${_ts}"}"
+        cp -p "${_key}" "${HOSTKEY_DIR}/${_orig}"
+        case "${_orig}" in
+            *.pub) chmod 644 "${HOSTKEY_DIR}/${_orig}" ;;
+            *)     chmod 600 "${HOSTKEY_DIR}/${_orig}" ;;
+        esac
+        chown 0:0 "${HOSTKEY_DIR}/${_orig}" 2>/dev/null || true
+        _restored_any=1
+    done
+    if [ "${_restored_any}" -eq 1 ]; then
+        restore_selinux_context "${HOSTKEY_DIR}"/ssh_host_*
+    fi
+    return 0
+}
+
+# Undo any host key modifications made during this run: restores backed-up host
+# keys and removes a newly created ML-DSA key if none existed before this run.
+rollback_host_keys() {
+    if [ "${KEYS_REGENERATED}" -eq 1 ] || [ "${MLDSA_KEY_CREATED}" -eq 1 ]; then
+        restore_host_keys_from_timestamp "${TIMESTAMP}"
+        if [ "${MLDSA_KEY_CREATED}" -eq 1 ] \
+            && [ ! -f "${BACKUP_DIR}/ssh_host_mldsa44_ed25519_key.bak.${TIMESTAMP}" ]; then
+            rm -f "${HOSTKEY_DIR}/ssh_host_mldsa44_ed25519_key" \
+                  "${HOSTKEY_DIR}/ssh_host_mldsa44_ed25519_key.pub" 2>/dev/null || true
+        fi
+        log_info "Restored previous host key state from ${BACKUP_DIR}/."
+    fi
+}
+
+# Automatic in-flight rollback called if live `sshd -t` validation or service
+# reload/restart fails after applying changes. Restores this run's sshd_config
+# and host keys back to their pre-run state.
+rollback_live_changes() {
+    log_warn "Rolling back changes from backup (${TIMESTAMP})..."
+    if [ -n "${BACKUP_FILE}" ] && [ -f "${BACKUP_FILE}" ]; then
+        cp -p "${BACKUP_FILE}" "${SSHD_CONFIG}"
+        chmod 600 "${SSHD_CONFIG}"
+        chown 0:0 "${SSHD_CONFIG}" 2>/dev/null || true
+        restore_selinux_context "${SSHD_CONFIG}"
+        log_info "Restored ${SSHD_CONFIG} from ${BACKUP_FILE}."
+    fi
+    rollback_host_keys
+}
+
+# Standalone handler for --list-backups: lists every timestamped sshd_config
+# backup in BACKUP_DIR and indicates whether matching host key backups exist.
+do_list_backups() {
+    log_banner "Available Backups in ${BACKUP_DIR}"
+    if [ ! -d "${BACKUP_DIR}" ]; then
+        log_info "Backup directory ${BACKUP_DIR} does not exist."
+        exit 0
+    fi
+    _found=0
+    for _bf in "${BACKUP_DIR}"/sshd_config.bak.*; do
+        [ -f "${_bf}" ] || continue
+        _ts="${_bf##*.bak.}"
+        _hk_note="config only"
+        for _hk in "${BACKUP_DIR}"/ssh_host_*.bak."${_ts}"; do
+            if [ -f "${_hk}" ]; then
+                _hk_note="config + host keys"
+                break
+            fi
+        done
+        printf '  %s%-17s%s  (%s)\n' "${C_BOLD}" "${_ts}" "${C_RESET}" "${_hk_note}"
+        _found=1
+    done
+    if [ "${_found}" -eq 0 ]; then
+        log_info "No backups found in ${BACKUP_DIR}."
+    else
+        printf '\n  Restore with: %s%s --rollback <TIMESTAMP>%s\n' "${C_DIM}" "${SCRIPT_CMD}" "${C_RESET}"
+    fi
+    exit 0
+}
+
+# Standalone handler for --rollback [TIMESTAMP]: restores a previous sshd_config
+# (and any matching host key backups) from BACKUP_DIR, validates syntax with
+# `sshd -t` before replacing the live file, and reloads/restarts sshd.
+do_rollback() {
+    check_root
+    detect_sshd_binary
+    detect_service_cmds
+
+    if [ ! -d "${BACKUP_DIR}" ]; then
+        log_err "Backup directory ${BACKUP_DIR} does not exist."
+        exit 1
+    fi
+
+    # Resolve "latest" (or omitted timestamp) using lexical glob order of YYYYMMDD-HHMMSS
+    _target_ts="${ROLLBACK_TARGET}"
+    if [ -z "${_target_ts}" ] || [ "${_target_ts}" = "latest" ]; then
+        _latest=""
+        for _bf in "${BACKUP_DIR}"/sshd_config.bak.*; do
+            [ -f "${_bf}" ] || continue
+            _latest="${_bf##*.bak.}"
+        done
+        _target_ts="${_latest}"
+    fi
+
+    if [ -z "${_target_ts}" ]; then
+        log_err "No backups found in ${BACKUP_DIR}."
+        exit 1
+    fi
+
+    _src_cfg="${BACKUP_DIR}/sshd_config.bak.${_target_ts}"
+    if [ ! -f "${_src_cfg}" ]; then
+        log_err "Backup file not found: ${_src_cfg}"
+        exit 1
+    fi
+
+    _has_key_bak=0
+    for _hk in "${BACKUP_DIR}"/ssh_host_*.bak."${_target_ts}"; do
+        if [ -f "${_hk}" ]; then
+            _has_key_bak=1
+            break
+        fi
+    done
+
+    log_banner "OpenSSH Configuration Rollback"
+    log_kv "Backup timestamp" "${_target_ts}"
+    log_kv "Config backup" "${_src_cfg}"
+    log_kv "Target config" "${SSHD_CONFIG}"
+    if [ "${_has_key_bak}" -eq 1 ]; then
+        log_kv "Host key backup" "Found (will restore)"
+    else
+        log_kv "Host key backup" "None for this timestamp"
+    fi
+
+    if [ "${ASSUME_YES}" -eq 0 ]; then
+        if ! confirm "Restore backup ${_target_ts} to ${SSHD_CONFIG}?"; then
+            log_info "Rollback cancelled."
+            exit 0
+        fi
+    fi
+
+    # Stage the backup on the same filesystem as SSHD_CONFIG so mv -f is atomic,
+    # restore matching host keys first so `sshd -t` can validate HostKey lines,
+    # and refuse to touch live SSHD_CONFIG if syntax validation fails.
+    TEMP_CONFIG=$(make_temp_file "${SSH_DIR}" "sshd_rollback")
+    cp -p "${_src_cfg}" "${TEMP_CONFIG}"
+    chmod 600 "${TEMP_CONFIG}"
+    chown 0:0 "${TEMP_CONFIG}" 2>/dev/null || true
+
+    if [ "${_has_key_bak}" -eq 1 ]; then
+        restore_host_keys_from_timestamp "${_target_ts}"
+        log_ok "Host keys restored from timestamp ${_target_ts}."
+    fi
+
+    if ! "${SSHD_BIN}" -t -f "${TEMP_CONFIG}"; then
+        log_err "Backup configuration failed syntax validation (${SSHD_BIN} -t). Live config not modified."
+        exit 1
+    fi
+
+    mv -f "${TEMP_CONFIG}" "${SSHD_CONFIG}"
+    TEMP_CONFIG=""
+    restore_selinux_context "${SSHD_CONFIG}"
+    log_ok "Restored ${SSHD_CONFIG} from ${_src_cfg}."
+
+    # Restart sshd if host keys changed; otherwise a graceful reload suffices
+    if [ "${_has_key_bak}" -eq 1 ]; then
+        _rb_cmd=$(svc_cmd_display "restart")
+        log_info "Restarting sshd (${_rb_cmd})..."
+        svc_restart
+    else
+        _rb_cmd=$(svc_cmd_display "reload")
+        log_info "Reloading sshd (${_rb_cmd})..."
+        svc_reload
+    fi
+    log_ok "Rollback complete and sshd service refreshed."
+    exit 0
+}
+
+# ==============================================================================
+# OS-Specific Firewall Rate-Limiting Guidance
+# ==============================================================================
+
+# Print read-only, OS-tailored examples for rate-limiting SSH brute-force floods
+# at the firewall layer (PF, NPF/blocklistd, nftables/fail2ban). Does NOT modify
+# any firewall rules automatically.
+print_firewall_guidance() {
+    case "${OS_NAME}" in
+        OpenBSD)
+            log_banner "Firewall Defense-in-Depth (OpenBSD PF)"
+            cat << EOF
+Protect SSH from brute-force floods in /etc/pf.conf:
+
+  table <bruteforce> persist
+  block quick from <bruteforce>
+  pass in on egress proto tcp to port ${SSH_PORT} \\
+      flags S/SA keep state \\
+      (max-src-conn 15, max-src-conn-rate 5/30, \\
+       overload <bruteforce> flush global)
+
+Apply with:
+  doas pfctl -f /etc/pf.conf
+EOF
+            ;;
+        FreeBSD)
+            log_banner "Firewall Defense-in-Depth (FreeBSD PF / blacklistd)"
+            cat << EOF
+Protect SSH in /etc/pf.conf (replace ext_if with your WAN interface):
+
+  ext_if = "vtnet0"
+  table <bruteforce> persist
+  block quick from <bruteforce>
+  pass in on \$ext_if proto tcp to port ${SSH_PORT} \\
+      flags S/SA keep state \\
+      (max-src-conn 15, max-src-conn-rate 5/30, \\
+       overload <bruteforce> flush global)
+
+Apply with:
+  service pf reload
+  # Or enable FreeBSD's built-in blacklistd(8) / blocklistd(8).
+EOF
+            ;;
+        NetBSD)
+            log_banner "Firewall Defense-in-Depth (NetBSD NPF / blocklistd)"
+            cat << EOF
+Protect SSH on NetBSD using blocklistd(8) with NPF:
+
+  # Enable blocklistd in /etc/rc.conf:
+  blocklistd=YES
+  # Add dynamic blocklist table in /etc/npf.conf and reload:
+  /etc/rc.d/npf reload && /etc/rc.d/blocklistd start
+EOF
+            ;;
+        Darwin)
+            log_banner "Firewall Defense-in-Depth (macOS PF)"
+            cat << EOF
+Protect SSH on macOS via PF (/etc/pf.conf) or Application Firewall:
+
+  table <bruteforce> persist
+  block quick from <bruteforce>
+  pass in proto tcp to port ${SSH_PORT} \\
+      flags S/SA keep state \\
+      (max-src-conn 15, max-src-conn-rate 5/30, \\
+       overload <bruteforce> flush global)
+
+Apply with:
+  sudo pfctl -ef /etc/pf.conf
+EOF
+            ;;
+        *)
+            log_banner "Firewall Defense-in-Depth (Linux nftables / fail2ban)"
+            cat << EOF
+Rate-limit incoming SSH connections on port ${SSH_PORT}:
+
+  # nftables (10 new connections/min per source IP):
+  nft add rule inet filter input tcp dport ${SSH_PORT} ct state new meter ssh-meter { ip saddr limit rate 10/minute } accept
+  nft add rule inet filter input tcp dport ${SSH_PORT} ct state new drop
+
+  # Or install fail2ban:
+  # Debian/Ubuntu: apt install fail2ban && systemctl enable --now fail2ban
+  # RHEL/Rocky:    dnf install epel-release fail2ban && systemctl enable --now fail2ban
+EOF
+            ;;
+    esac
+}
+
+# ==============================================================================
+# Pre-Flight Summary & Final Verification Cards
+# ==============================================================================
+
+# Print a concise overview of all detected settings, planned crypto suites, and
+# host key actions before modifying anything on disk, followed by environment
+# advisories (PQ-only KEX compatibility, sshd_config.d drop-ins, systemd socket
+# activation overrides, and FIPS mode).
+print_preflight_summary() {
+    [ "${QUIET}" -eq 1 ] && return 0
+
+    _root_desc="${PERMIT_ROOT_LOGIN:-no}"
+    if [ "${ALLOW_ROOT_ONLY}" -eq 1 ] && [ "${_root_desc}" = "no" ]; then
+        _root_desc="no (--allow-root-only: not needed)"
+    fi
+
+    _listen_desc="${LISTEN_ADDRS:-any (all available interfaces)}"
+    if [ -n "${LISTEN_ADDRS}" ]; then
+        _listen_desc="${LISTEN_ADDRS} (${LISTEN_SOURCE})"
+    fi
+
+    _mldsa_needs_gen=0
+    if [ "${SUPPORT_MLDSA_HOSTKEY}" -eq 1 ] && ! mldsa_host_key_valid; then
+        _mldsa_needs_gen=1
+    fi
+
+    _keys_desc="Keep existing"
+    if [ "${REGEN_KEYS}" = "yes" ]; then
+        if [ "${SUPPORT_MLDSA_HOSTKEY}" -eq 1 ]; then
+            _keys_desc="Regenerate ML-DSA-44+Ed25519, Ed25519, RSA-4096"
+        else
+            _keys_desc="Regenerate RSA-4096 + Ed25519"
+        fi
+    elif [ "${REGEN_KEYS}" = "no" ]; then
+        if [ "${_mldsa_needs_gen}" -eq 1 ]; then
+            _keys_desc="Keep Ed25519/RSA; generate missing ML-DSA-44+Ed25519"
+        else
+            _keys_desc="Keep existing (generate if missing)"
+        fi
+    elif [ "${DRY_RUN}" -eq 1 ]; then
+        if [ "${_mldsa_needs_gen}" -eq 1 ]; then
+            _keys_desc="Unchanged (dry-run; would generate ML-DSA-44+Ed25519)"
+        else
+            _keys_desc="Unchanged (dry-run)"
+        fi
+    else
+        if [ "${_mldsa_needs_gen}" -eq 1 ]; then
+            _keys_desc="Prompt for Ed25519/RSA; auto-generate ML-DSA-44+Ed25519"
+        else
+            _keys_desc="Prompt before modifying"
+        fi
+    fi
+
+    _pam_desc="not supported (omitted)"
+    [ "${SUPPORT_USE_PAM}" -eq 1 ] && _pam_desc="yes (probed)"
+
+    log_banner "Pre-Flight Summary"
+    log_kv "Platform / Init" "${OS_NAME} (${INIT_SYSTEM}, unit: ${SVC_NAME})"
+    log_kv "sshd Binary" "${SSHD_BIN}"
+    log_kv "Target Config" "${SSHD_CONFIG}"
+    log_kv "SSH Port" "${SSH_PORT} (${PORT_SOURCE})"
+    log_kv "Listen Address" "${_listen_desc}"
+    log_kv "Root Login" "${_root_desc}"
+    if [ -n "${ALLOW_GROUP}" ]; then
+        log_kv "AllowGroups" "${ALLOW_GROUP} (keyed: ${KEYED_GROUP_USERS:-none visible})"
+    else
+        log_kv "AllowGroups" "(unrestricted)"
+    fi
+    log_kv "MaxSessions" "${MAX_SESSIONS}"
+    log_kv "Forwarding" "TCP=${ALLOW_TCP_FORWARDING}, Agent=${ALLOW_AGENT_FORWARDING}, StreamLocal=no, X11=no"
+    log_kv "UsePAM" "${_pam_desc}"
+    log_kv "Host Keys" "${_keys_desc}"
+    log_kv "KEX Policy" "${KEX_MODE}"
+    log_kv "KEX Algorithms" "${KEX_ALGORITHMS}"
+    log_kv "Ciphers" "${CIPHERS}"
+    log_kv "MACs" "${MACS}"
+    log_kv "HostKeyAlgs" "${HOSTKEY_ALGORITHMS}"
+    if [ "${FIPS_MODE}" -eq 1 ]; then
+        log_kv "FIPS Mode" "Active (filtered non-FIPS ciphers/MACs)"
+    fi
+    if [ "${SSH_SOCKET_ACTIVE}" -eq 1 ]; then
+        log_kv "Socket Activation" "Active (${SSH_SOCKET_UNIT})"
+    fi
+    print_hr
+
+    # Surface important environmental advisories right under the summary
+    if [ "${KEX_MODE}" = "post-quantum only (default)" ]; then
+        log_info "PQ-only KEX active (requires OpenSSH 8.5+ or modern PQ-capable clients). Pass --compat-kex to include classical fallbacks."
+    fi
+    if [ -n "${DROPIN_FILES}" ]; then
+        log_warn "Found drop-in config(s) in ${SSH_DIR}/sshd_config.d/: ${DROPIN_FILES}"
+        log_warn "Hardened ${SSHD_CONFIG} intentionally omits 'Include sshd_config.d/*.conf' to prevent cloud-init overrides."
+    fi
+    if [ "${SSH_SOCKET_ACTIVE}" -eq 1 ] && { [ -n "${CLI_PORT}" ] || [ -n "${CLI_LISTEN_ADDRS}" ]; }; then
+        log_warn "${SSH_SOCKET_UNIT} is active! systemd socket activation overrides Port/ListenAddress in sshd_config."
+        log_warn "Update ${SSH_SOCKET_UNIT} via 'systemctl edit ${SSH_SOCKET_UNIT}' or switch to ${SVC_NAME}.service."
+    fi
+    if [ "${FIPS_MODE}" -eq 1 ]; then
+        log_warn "Kernel FIPS mode is enabled; review KEX/cipher policies if your distro enforces crypto-policies."
+    fi
+}
+
+# Print the final verification and rollback card at the very bottom of the run
+# so operators see the test command and instant rollback command without scrolling.
+print_final_card() {
+    [ "${QUIET}" -eq 1 ] && return 0
+
+    printf '\n'
+    print_hr
+    printf '%s%sIMPORTANT: VERIFY ACCESS BEFORE CLOSING THIS SESSION%s\n' "${C_BOLD}" "${C_YELLOW}" "${C_RESET}"
+    print_hr
+    if [ "${SVC_APPLIED}" -eq 0 ]; then
+        printf '  1. Apply changes:     %s%s%s\n' "${C_BOLD}" "${ACTION_CMD_DISPLAY}" "${C_RESET}"
+        printf '  2. Test in NEW shell: %sssh -p %s %s@<host>%s\n' "${C_BOLD}${C_GREEN}" "${SSH_PORT}" "${PRIMARY_TEST_USER}" "${C_RESET}"
+    else
+        printf '  1. Keep this shell OPEN and test login from a NEW terminal:\n'
+        printf '     %sssh -p %s %s@<host>%s\n' "${C_BOLD}${C_GREEN}" "${SSH_PORT}" "${PRIMARY_TEST_USER}" "${C_RESET}"
+    fi
+    printf '  2. Instant rollback if anything goes wrong:\n'
+    printf '     %s%s --rollback %s%s\n' "${C_DIM}" "${SCRIPT_CMD}" "${TIMESTAMP}" "${C_RESET}"
+    print_hr
+}
+
+# ==============================================================================
+# Command-Line Argument Parsing & Path/Option Validation
+# ==============================================================================
+
+# Guard helper for options taking an argument: rejects missing values or a
+# following flag (starting with '-') so typos cannot silently consume the next option.
+require_opt_arg() {
+    _flag="$1"
+    _val="${2:-}"
+    case "${_val}" in
+        ''|-*)
+            log_err "Option ${_flag} requires a value."
+            exit 1
+            ;;
+    esac
+}
+
+# Parse all CLI flags (supporting both `--opt value` and `--opt=value` forms)
+parse_args() {
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            -h|--help)
+                show_help
+                exit 0
+                ;;
+            -V|--version)
+                show_version
+                exit 0
+                ;;
+            -y|--yes)
+                ASSUME_YES=1
+                shift
+                ;;
+            -n|--dry-run)
+                DRY_RUN=1
+                shift
+                ;;
+            -d|--diff)
+                SHOW_DIFF=1
+                shift
+                ;;
+            -q|--quiet)
+                QUIET=1
+                shift
+                ;;
+            --no-color)
+                NO_COLOR_FLAG=1
+                shift
+                ;;
+            -c|--config)
+                require_opt_arg "$1" "${2:-}"
+                SSHD_CONFIG="$2"
+                shift 2
+                ;;
+            --config=*)
+                _v="${1#*=}"
+                require_opt_arg "--config" "${_v}"
+                SSHD_CONFIG="${_v}"
+                shift
+                ;;
+            -p|--port)
+                require_opt_arg "$1" "${2:-}"
+                CLI_PORT="$2"
+                shift 2
+                ;;
+            --port=*)
+                _v="${1#*=}"
+                require_opt_arg "--port" "${_v}"
+                CLI_PORT="${_v}"
+                shift
+                ;;
+            -L|--listen-address)
+                require_opt_arg "$1" "${2:-}"
+                CLI_LISTEN_ADDRS="${CLI_LISTEN_ADDRS:+${CLI_LISTEN_ADDRS} }$2"
+                shift 2
+                ;;
+            --listen-address=*)
+                _v="${1#*=}"
+                require_opt_arg "--listen-address" "${_v}"
+                CLI_LISTEN_ADDRS="${CLI_LISTEN_ADDRS:+${CLI_LISTEN_ADDRS} }${_v}"
+                shift
+                ;;
+            --max-sessions)
+                require_opt_arg "$1" "${2:-}"
+                MAX_SESSIONS="$2"
+                shift 2
+                ;;
+            --max-sessions=*)
+                _v="${1#*=}"
+                require_opt_arg "--max-sessions" "${_v}"
+                MAX_SESSIONS="${_v}"
+                shift
+                ;;
+            --regen-keys)
+                if [ "${REGEN_KEYS}" = "no" ]; then
+                    log_err "Cannot combine --regen-keys and --no-regen-keys."
+                    exit 1
+                fi
+                REGEN_KEYS="yes"
+                shift
+                ;;
+            --no-regen-keys)
+                if [ "${REGEN_KEYS}" = "yes" ]; then
+                    log_err "Cannot combine --regen-keys and --no-regen-keys."
+                    exit 1
+                fi
+                REGEN_KEYS="no"
+                shift
+                ;;
+            --permit-root-login)
+                PERMIT_ROOT_LOGIN="prohibit-password"
+                shift
+                ;;
+            --allow-root-only)
+                ALLOW_ROOT_ONLY=1
+                shift
+                ;;
+            --allow-tcp-forwarding)
+                ALLOW_TCP_FORWARDING="yes"
+                shift
+                ;;
+            --allow-agent-forwarding)
+                ALLOW_AGENT_FORWARDING="yes"
+                shift
+                ;;
+            --strict-terrapin|--no-chacha20)
+                STRICT_TERRAPIN=1
+                shift
+                ;;
+            --compat-kex)
+                COMPAT_KEX=1
+                shift
+                ;;
+            -g|--allow-group)
+                require_opt_arg "$1" "${2:-}"
+                ALLOW_GROUP="$2"
+                shift 2
+                ;;
+            --allow-group=*)
+                _v="${1#*=}"
+                require_opt_arg "--allow-group" "${_v}"
+                ALLOW_GROUP="${_v}"
+                shift
+                ;;
+            --list-backups)
+                LIST_BACKUPS=1
+                shift
+                ;;
+            --rollback)
+                ROLLBACK_MODE=1
+                if [ $# -ge 2 ]; then
+                    case "$2" in
+                        -*) ;;
+                        *)
+                            ROLLBACK_TARGET="$2"
+                            shift
+                            ;;
+                    esac
+                fi
+                shift
+                ;;
+            --rollback=*)
+                ROLLBACK_MODE=1
+                ROLLBACK_TARGET="${1#*=}"
+                shift
+                ;;
+            --firewall-guide)
+                FIREWALL_GUIDE_ONLY=1
+                shift
+                ;;
+            *)
+                log_err "Unknown option: $1"
+                printf '\n' >&2
+                show_help >&2
+                exit 1
+                ;;
+        esac
+    done
+}
+
+# Derive SSH_DIR, BACKUP_DIR, and HOSTKEY_DIR from SSHD_CONFIG, and validate
+# numeric CLI arguments before probing or touching the host.
+resolve_paths_and_validate() {
+    # If -c points to a custom file outside /etc/ssh (e.g. a staging path) that
+    # does not contain host keys alongside it, keep HOSTKEY_DIR at /etc/ssh so
+    # HostKey directives still reference the system's real host keys.
+    case "${SSHD_CONFIG}" in
+        */*) SSH_DIR="${SSHD_CONFIG%/*}" ;;
+        *)   SSH_DIR="." ;;
+    esac
+    [ -z "${SSH_DIR}" ] && SSH_DIR="/"
+    BACKUP_DIR="${SSH_DIR}/backups"
+    if [ -f "${SSH_DIR}/ssh_host_mldsa44_ed25519_key" ] \
+        || [ -f "${SSH_DIR}/ssh_host_ed25519_key" ] \
+        || [ -f "${SSH_DIR}/ssh_host_rsa_key" ] \
+        || [ "${SSH_DIR}" = "/etc/ssh" ] \
+        || [ "${SSH_DIR}" = "/usr/local/etc/ssh" ]; then
+        HOSTKEY_DIR="${SSH_DIR}"
+    else
+        HOSTKEY_DIR="/etc/ssh"
+    fi
+
+    if [ -n "${CLI_PORT}" ]; then
+        case "${CLI_PORT}" in
+            ''|*[!0-9]*)
+                log_err "Invalid port '${CLI_PORT}'. Must be a number between 1 and 65535."
+                exit 1
+                ;;
+        esac
+        if [ "${CLI_PORT}" -lt 1 ] || [ "${CLI_PORT}" -gt 65535 ]; then
+            log_err "Port '${CLI_PORT}' out of range (1-65535)."
+            exit 1
+        fi
+    fi
+
+    case "${MAX_SESSIONS}" in
+        ''|*[!0-9]*)
+            log_err "Invalid --max-sessions '${MAX_SESSIONS}'. Must be a number between 1 and 100."
+            exit 1
+            ;;
+    esac
+    if [ "${MAX_SESSIONS}" -lt 1 ] || [ "${MAX_SESSIONS}" -gt 100 ]; then
+        log_err "--max-sessions '${MAX_SESSIONS}' out of range (1-100)."
+        exit 1
+    fi
+}
+
+# ==============================================================================
+# Hardening Workflow Steps
+# ==============================================================================
+
+# Non-destructive dry-run mode: generates the proposed config in RAM tmpfs (or
+# /tmp), validates syntax with `sshd -t` using ephemeral dummy keys when needed,
+# and displays either the unified diff or full config plus host key fingerprints.
+run_dry_run() {
+    log_step "DRY-RUN" "Generating and validating proposed configuration"
+    generate_config_file "${TEMP_CONFIG}" 1
+
+    # Validate syntax with `sshd -t`. Because `sshd -t` requires readable HostKey
+    # files on disk, dry runs handle three cases without touching /etc/ssh:
+    #   1. Non-root dry run: generate an ephemeral dummy Ed25519 key in scratch
+    #      tmpfs and point a scratch copy of the config at it (real keys are 0600 root).
+    #   2. Root dry run when ML-DSA is supported but not yet generated: substitute
+    #      a temporary dummy ML-DSA key in a scratch copy so validation succeeds.
+    #   3. Standard root dry run: validate TEMP_CONFIG directly against real keys.
+    _dry_ok=0
+    _scratch=$(get_scratch_tmp_dir)
+    if [ "$(id -u)" -ne 0 ]; then
+        DRY_DUMMY_DIR=$(make_temp_dir "${_scratch}" "sshd_dummy")
+        ssh-keygen -t ed25519 -f "${DRY_DUMMY_DIR}/dummy_host_key" -N "" -q >/dev/null 2>&1 || true
+        _dry_test_cfg="${DRY_DUMMY_DIR}/test_sshd_config"
+        awk -v hk="${DRY_DUMMY_DIR}/dummy_host_key" '
+            /^[[:space:]]*HostKey[[:space:]]/ {
+                if (!seen) { print "HostKey " hk; seen = 1 }
+                next
+            }
+            { print }
+        ' "${TEMP_CONFIG}" > "${_dry_test_cfg}"
+        if "${SSHD_BIN}" -t -f "${_dry_test_cfg}"; then
+            _dry_ok=1
+        fi
+    elif [ "${SUPPORT_MLDSA_HOSTKEY}" -eq 1 ] && ! mldsa_host_key_valid; then
+        DRY_DUMMY_DIR=$(make_temp_dir "${_scratch}" "sshd_dummy")
+        _dry_test_cfg="${DRY_DUMMY_DIR}/test_sshd_config"
+        if generate_mldsa_host_key "${DRY_DUMMY_DIR}/dummy_mldsa_key"; then
+            awk -v old="${HOSTKEY_DIR}/ssh_host_mldsa44_ed25519_key" \
+                -v repl="${DRY_DUMMY_DIR}/dummy_mldsa_key" '
+                $1 == "HostKey" && $2 == old { print "HostKey " repl; next }
+                { print }
+            ' "${TEMP_CONFIG}" > "${_dry_test_cfg}"
+        else
+            awk -v old="${HOSTKEY_DIR}/ssh_host_mldsa44_ed25519_key" '
+                $1 == "HostKey" && $2 == old { next }
+                { print }
+            ' "${TEMP_CONFIG}" > "${_dry_test_cfg}"
+        fi
+        if "${SSHD_BIN}" -t -f "${_dry_test_cfg}"; then
+            _dry_ok=1
+        fi
+    else
+        if "${SSHD_BIN}" -t -f "${TEMP_CONFIG}"; then
+            _dry_ok=1
+        fi
+    fi
+
+    if [ "${_dry_ok}" -eq 1 ]; then
+        log_ok "Syntax validation passed (${SSHD_BIN} -t)."
+    else
+        log_err "Syntax validation failed (${SSHD_BIN} -t)."
+    fi
+
+    # Show either a unified diff (--diff) or the full proposed configuration
+    if [ "${SHOW_DIFF}" -eq 1 ]; then
+        show_config_diff "${TEMP_CONFIG}"
+    elif [ "${QUIET}" -eq 0 ]; then
+        printf '\n%sProposed Configuration (%s):%s\n' "${C_BOLD}" "${SSHD_CONFIG}" "${C_RESET}"
+        print_hr
+        cat "${TEMP_CONFIG}"
+        print_hr
+        log_info "Tip: Pass --diff (-d) to view a unified diff against existing ${SSHD_CONFIG}."
+    fi
+
+    print_host_key_fingerprints
+
+    # Exit non-zero if `sshd -t` failed so CI/automation pipelines catch errors
+    if [ "${_dry_ok}" -ne 1 ]; then
+        log_err "Dry run failed due to syntax validation errors. No files were modified."
+        exit 1
+    fi
+
+    log_ok "Dry run completed successfully. No files were modified."
+    exit 0
+}
+
+# STEP 2: Create/lock down BACKUP_DIR (0700) and save a timestamped copy of the
+# existing sshd_config (0600) before making any live changes.
+backup_existing_config() {
+    log_step "2/5" "Backing up existing configuration"
+
+    if [ ! -d "${BACKUP_DIR}" ]; then
+        mkdir -p "${BACKUP_DIR}"
+        chmod 700 "${BACKUP_DIR}"
+        chown 0:0 "${BACKUP_DIR}" 2>/dev/null || true
+        log_ok "Created secure backup directory: ${BACKUP_DIR} (0700)"
+    else
+        chmod 700 "${BACKUP_DIR}"
+    fi
+
+    BACKUP_FILE="${BACKUP_DIR}/sshd_config.bak.${TIMESTAMP}"
+    if [ -f "${SSHD_CONFIG}" ]; then
+        cp -p "${SSHD_CONFIG}" "${BACKUP_FILE}"
+        chmod 600 "${BACKUP_FILE}"
+        chown 0:0 "${BACKUP_FILE}" 2>/dev/null || true
+        log_ok "Config backup saved to ${BACKUP_FILE}"
+    else
+        log_info "No existing ${SSHD_CONFIG} found to back up."
+    fi
+}
+
+# STEP 3: Safely manage SSH host keys using a private (0700) staging directory
+# inside HOSTKEY_DIR (same filesystem for atomic `mv -f`, zero TOCTOU race).
+# Three paths:
+#   1. REGEN_KEYS=yes: generate fresh RSA-4096, Ed25519 (and ML-DSA hybrid if
+#      supported) inside TMP_KEY_DIR, back up old keys, then atomically replace.
+#   2. REGEN_KEYS=no + missing/mismatched ML-DSA key: keep Ed25519/RSA untouched
+#      and add only the ML-DSA-44+Ed25519 hybrid key atomically.
+#   3. Otherwise: leave all existing host keys untouched.
+manage_host_keys() {
+    log_step "3/5" "Checking and managing SSH host keys"
+
+    _has_ed25519=0
+    _has_rsa=0
+    [ -f "${HOSTKEY_DIR}/ssh_host_ed25519_key" ] && _has_ed25519=1
+    [ -f "${HOSTKEY_DIR}/ssh_host_rsa_key" ] && _has_rsa=1
+
+    # If neither Ed25519 nor RSA host keys exist yet, force key generation so sshd can start
+    if [ "${_has_ed25519}" -eq 0 ] && [ "${_has_rsa}" -eq 0 ]; then
+        log_warn "No Ed25519 or RSA host keys detected in ${HOSTKEY_DIR}. Generating required host keys..."
+        REGEN_KEYS="yes"
+    fi
+
+    # Decide whether to regenerate existing keys when neither --regen-keys nor
+    # --no-regen-keys was specified. Non-interactive (-y) runs default to keeping
+    # existing keys so automated provisioning does not break client known_hosts.
+    if [ -z "${REGEN_KEYS}" ]; then
+        if [ "${ASSUME_YES}" -eq 1 ]; then
+            REGEN_KEYS="no"
+        else
+            log_info "Regenerating host keys triggers 'Host key verification failed' warnings on clients until known_hosts is updated."
+            if [ "${SUPPORT_MLDSA_HOSTKEY}" -eq 1 ]; then
+                if mldsa_host_key_valid; then
+                    _regen_prompt="Regenerate ML-DSA-44+Ed25519, Ed25519, and RSA (4096-bit) host keys?"
+                else
+                    _regen_prompt="Regenerate existing Ed25519 and RSA (4096-bit) host keys too? (Missing ML-DSA-44+Ed25519 key will be added either way)"
+                fi
+            else
+                _regen_prompt="Regenerate RSA (4096-bit) and Ed25519 host keys?"
+            fi
+            if confirm "${_regen_prompt}"; then
+                REGEN_KEYS="yes"
+            else
+                REGEN_KEYS="no"
+            fi
+        fi
+    fi
+
+    if [ "${REGEN_KEYS}" = "yes" ]; then
+        # Stage all newly generated keys in a private (0700) directory on the same
+        # filesystem as HOSTKEY_DIR so ssh-keygen writes directly to fresh paths
+        # and the final `mv -f` is a guaranteed atomic rename(2).
+        TMP_KEY_DIR=$(make_temp_dir "${HOSTKEY_DIR}" "ssh_host_keys.tmp")
+        _staged_rsa="${TMP_KEY_DIR}/ssh_host_rsa_key"
+        _staged_ed25519="${TMP_KEY_DIR}/ssh_host_ed25519_key"
+        _staged_mldsa=""
+
+        log_info "Generating new 4096-bit RSA host key..."
+        ssh-keygen -q -t rsa -b 4096 -f "${_staged_rsa}" -N ""
+        log_info "Generating new Ed25519 host key..."
+        ssh-keygen -q -t ed25519 -f "${_staged_ed25519}" -N ""
+
+        if [ "${SUPPORT_MLDSA_HOSTKEY}" -eq 1 ]; then
+            _staged_mldsa="${TMP_KEY_DIR}/ssh_host_mldsa44_ed25519_key"
+            log_info "Generating new ML-DSA-44+Ed25519 post-quantum hybrid host key..."
+            if ! generate_mldsa_host_key "${_staged_mldsa}"; then
+                # Gracefully degrade to Ed25519 + RSA if ssh-keygen rejects the ML-DSA type
+                log_warn "Failed to generate ${MLDSA_KEY_ALG} host key via ssh-keygen; continuing with Ed25519 and RSA."
+                rm -f "${_staged_mldsa}" "${_staged_mldsa}.pub" 2>/dev/null || true
+                _staged_mldsa=""
+                SUPPORT_MLDSA_HOSTKEY=0
+                HOSTKEY_ALGORITHMS=$(strip_algorithm_token "${HOSTKEY_ALGORITHMS}" "${MLDSA_KEY_ALG}")
+            fi
+        fi
+
+        # Back up all existing host keys using the same TIMESTAMP as BACKUP_FILE so
+        # `--rollback <TIMESTAMP>` restores both config and keys together.
+        log_info "Backing up previous host keys to ${BACKUP_DIR}/..."
+        for _key in "${HOSTKEY_DIR}"/ssh_host_*_key "${HOSTKEY_DIR}"/ssh_host_*_key.pub; do
+            [ -f "${_key}" ] || continue
+            _kbase="${_key##*/}"
+            cp -p "${_key}" "${BACKUP_DIR}/${_kbase}.bak.${TIMESTAMP}"
+        done
+
+        # Set strict key permissions (0600 private / 0644 public) before moving live
+        chmod 600 "${_staged_rsa}" "${_staged_ed25519}"
+        chmod 644 "${_staged_rsa}.pub" "${_staged_ed25519}.pub"
+        chown 0:0 "${_staged_rsa}" "${_staged_rsa}.pub" "${_staged_ed25519}" "${_staged_ed25519}.pub" 2>/dev/null || true
+
+        # Atomically replace live host keys
+        mv -f "${_staged_rsa}" "${HOSTKEY_DIR}/ssh_host_rsa_key"
+        mv -f "${_staged_rsa}.pub" "${HOSTKEY_DIR}/ssh_host_rsa_key.pub"
+        mv -f "${_staged_ed25519}" "${HOSTKEY_DIR}/ssh_host_ed25519_key"
+        mv -f "${_staged_ed25519}.pub" "${HOSTKEY_DIR}/ssh_host_ed25519_key.pub"
+
+        if [ -n "${_staged_mldsa}" ]; then
+            chmod 600 "${_staged_mldsa}"
+            chmod 644 "${_staged_mldsa}.pub"
+            chown 0:0 "${_staged_mldsa}" "${_staged_mldsa}.pub" 2>/dev/null || true
+            mv -f "${_staged_mldsa}" "${HOSTKEY_DIR}/ssh_host_mldsa44_ed25519_key"
+            mv -f "${_staged_mldsa}.pub" "${HOSTKEY_DIR}/ssh_host_mldsa44_ed25519_key.pub"
+            MLDSA_KEY_CREATED=1
+        fi
+
+        rm -rf "${TMP_KEY_DIR}"
+        TMP_KEY_DIR=""
+
+        restore_selinux_context "${HOSTKEY_DIR}"/ssh_host_*
+        KEYS_REGENERATED=1
+        log_ok "Host keys generated and atomically replaced."
+    elif [ "${SUPPORT_MLDSA_HOSTKEY}" -eq 1 ] && ! mldsa_host_key_valid; then
+        # OpenSSH supports ML-DSA-44+Ed25519, but no valid key exists on disk yet:
+        # add it alongside existing Ed25519/RSA keys without disrupting them.
+        log_info "Keeping existing Ed25519/RSA host keys."
+        if [ -f "${HOSTKEY_DIR}/ssh_host_mldsa44_ed25519_key" ]; then
+            log_warn "Existing ssh_host_mldsa44_ed25519_key does not match ${MLDSA_KEY_ALG}; backing up and regenerating..."
+            for _key in "${HOSTKEY_DIR}/ssh_host_mldsa44_ed25519_key" "${HOSTKEY_DIR}/ssh_host_mldsa44_ed25519_key.pub"; do
+                if [ -f "${_key}" ]; then
+                    _kbase="${_key##*/}"
+                    cp -p "${_key}" "${BACKUP_DIR}/${_kbase}.bak.${TIMESTAMP}"
+                fi
+            done
+        else
+            log_info "Generating missing ML-DSA-44+Ed25519 post-quantum hybrid host key..."
+        fi
+        TMP_KEY_DIR=$(make_temp_dir "${HOSTKEY_DIR}" "ssh_host_keys.tmp")
+        _staged_mldsa="${TMP_KEY_DIR}/ssh_host_mldsa44_ed25519_key"
+        if generate_mldsa_host_key "${_staged_mldsa}"; then
+            chmod 600 "${_staged_mldsa}"
+            chmod 644 "${_staged_mldsa}.pub"
+            chown 0:0 "${_staged_mldsa}" "${_staged_mldsa}.pub" 2>/dev/null || true
+            mv -f "${_staged_mldsa}" "${HOSTKEY_DIR}/ssh_host_mldsa44_ed25519_key"
+            mv -f "${_staged_mldsa}.pub" "${HOSTKEY_DIR}/ssh_host_mldsa44_ed25519_key.pub"
+            restore_selinux_context "${HOSTKEY_DIR}/ssh_host_mldsa44_ed25519_key" "${HOSTKEY_DIR}/ssh_host_mldsa44_ed25519_key.pub"
+            MLDSA_KEY_CREATED=1
+            log_ok "Post-quantum hybrid host key (${MLDSA_KEY_ALG}) generated and installed."
+        else
+            log_warn "Failed to generate ${MLDSA_KEY_ALG} host key via ssh-keygen; continuing with existing Ed25519/RSA host keys."
+            SUPPORT_MLDSA_HOSTKEY=0
+            HOSTKEY_ALGORITHMS=$(strip_algorithm_token "${HOSTKEY_ALGORITHMS}" "${MLDSA_KEY_ALG}")
+        fi
+        rm -rf "${TMP_KEY_DIR}"
+        TMP_KEY_DIR=""
+    else
+        log_info "Keeping existing host keys."
+    fi
+}
+
+# STEP 4: Generate final sshd_config into TEMP_CONFIG (same filesystem as
+# SSHD_CONFIG), validate with `sshd -t`, atomically rename into place, restore
+# SELinux context, and re-verify the live file (rolling back on failure).
+apply_and_validate_config() {
+    log_step "4/5" "Generating, validating, and applying configuration"
+
+    generate_config_file "${TEMP_CONFIG}"
+    chmod 600 "${TEMP_CONFIG}"
+    chown 0:0 "${TEMP_CONFIG}" 2>/dev/null || true
+
+    # Validate syntax BEFORE touching live sshd_config. If validation fails,
+    # restore any host keys modified in Step 3 and abort with live config intact.
+    if ! "${SSHD_BIN}" -t -f "${TEMP_CONFIG}"; then
+        log_err "Syntax validation failed on staged configuration."
+        rollback_host_keys
+        log_info "Live configuration at ${SSHD_CONFIG} was NOT modified."
+        exit 1
+    fi
+    log_ok "Staged configuration validated (${SSHD_BIN} -t)."
+
+    # Atomically replace SSHD_CONFIG on the same filesystem, clear TEMP_CONFIG so
+    # cleanup() does not remove it, and restore SELinux context if applicable.
+    mv -f "${TEMP_CONFIG}" "${SSHD_CONFIG}"
+    TEMP_CONFIG=""
+    restore_selinux_context "${SSHD_CONFIG}"
+
+    # Second syntax check directly on the live path; auto-rollback if anything went wrong
+    if ! "${SSHD_BIN}" -t -f "${SSHD_CONFIG}"; then
+        log_err "Final validation of live ${SSHD_CONFIG} failed!"
+        rollback_live_changes
+        exit 1
+    fi
+    log_ok "Hardened configuration atomically applied to ${SSHD_CONFIG}."
+}
+
+# STEP 5: Reload (config-only) or restart (host keys changed) sshd, verifying
+# service health and automatically rolling back if the daemon fails to apply.
+apply_service_change() {
+    log_step "5/5" "Applying changes to sshd service"
+
+    # Host key changes require a full restart so sshd loads the new private keys;
+    # config-only updates use a graceful reload. Neither drops the active SSH session.
+    if [ "${KEYS_REGENERATED}" -eq 1 ] || [ "${MLDSA_KEY_CREATED}" -eq 1 ]; then
+        ACTION_DESC="restart"
+    else
+        ACTION_DESC="reload"
+    fi
+    ACTION_CMD_DISPLAY=$(svc_cmd_display "${ACTION_DESC}")
+
+    _do_apply_svc=0
+    if [ "${ASSUME_YES}" -eq 1 ]; then
+        _do_apply_svc=1
+    else
+        if confirm "Execute '${ACTION_CMD_DISPLAY}' now?"; then
+            _do_apply_svc=1
+        fi
+    fi
+
+    SVC_APPLIED=0
+    if [ "${_do_apply_svc}" -eq 1 ]; then
+        log_info "Running: ${ACTION_CMD_DISPLAY}"
+        # Capture exit status without triggering `set -e` so we can auto-rollback on failure
+        if [ "${ACTION_DESC}" = "restart" ]; then
+            _svc_rc=0
+            svc_restart || _svc_rc=$?
+        else
+            _svc_rc=0
+            svc_reload || _svc_rc=$?
+        fi
+
+        if [ "${_svc_rc}" -eq 0 ]; then
+            log_ok "Daemon ${ACTION_DESC}ed successfully."
+            _chk_out=$(svc_check 2>&1 || true)
+            [ -n "${_chk_out}" ] && log_info "Service status: ${_chk_out}"
+            SVC_APPLIED=1
+        else
+            # Self-healing recovery: restore previous config + host keys and refresh sshd
+            log_err "Failed to ${ACTION_DESC} sshd! Attempting automatic rollback..."
+            rollback_live_changes
+            svc_reload >/dev/null 2>&1 || svc_restart >/dev/null 2>&1 || true
+            log_warn "Previous configuration restored. Please inspect system logs."
+            exit 1
+        fi
+    else
+        log_warn "Skipped daemon ${ACTION_DESC}. Changes will not take effect until you run: ${ACTION_CMD_DISPLAY}"
+    fi
+}
+
+# ==============================================================================
+# Main Entrypoint
+# ==============================================================================
+
+main() {
+    parse_args "$@"
+    init_ui
+    resolve_paths_and_validate
+
+    # Dispatch standalone utility modes and exit early without running hardening
+    if [ "${LIST_BACKUPS}" -eq 1 ]; then
+        do_list_backups
+    fi
+    if [ "${ROLLBACK_MODE}" -eq 1 ]; then
+        do_rollback
+    fi
+    if [ "${FIREWALL_GUIDE_ONLY}" -eq 1 ]; then
+        detect_sshd_binary
+        detect_existing_settings
+        print_firewall_guidance
+        exit 0
+    fi
+
+    # Phase 0: Read-only environment & capability discovery
+    check_root
+    detect_sshd_binary
+    detect_fips_mode
+    detect_existing_settings
+    detect_sshd_capabilities
+    detect_service_cmds
+    detect_crypto_algorithms
+
+    # Step 1: Verify SSH key coverage & group safety gates before making any plan
+    log_step "1/5" "Checking SSH keys and access safety gates"
+    check_ssh_keys
+    print_preflight_summary
+
+    # Stage the replacement sshd_config:
+    # - Live runs: stage in SSH_DIR so `mv -f` is an atomic same-filesystem rename(2).
+    # - Dry runs / non-root: stage in RAM-backed scratch tmpfs (or /tmp).
+    if [ "${DRY_RUN}" -eq 1 ] || [ "$(id -u)" -ne 0 ]; then
+        TEMP_DIR=$(get_scratch_tmp_dir)
+    else
+        TEMP_DIR="${SSH_DIR}"
+    fi
+    TEMP_CONFIG=$(make_temp_file "${TEMP_DIR}" "sshd_config")
+
+    # Non-destructive preview/validation path
+    if [ "${DRY_RUN}" -eq 1 ]; then
+        run_dry_run
+    fi
+
+    # Live run: optionally display unified diff, then require confirmation before touching disk
+    if [ "${SHOW_DIFF}" -eq 1 ]; then
+        generate_config_file "${TEMP_CONFIG}" 1
+        show_config_diff "${TEMP_CONFIG}"
+    fi
+    if [ "${ASSUME_YES}" -eq 0 ]; then
+        if ! confirm "Proceed with backing up and hardening ${SSHD_CONFIG}?"; then
+            log_info "Aborted by user. No files were modified."
+            exit 0
+        fi
+    fi
+
+    # Steps 2-5: Backup -> Host Keys -> Stage/Validate/Apply -> Reload/Restart
+    backup_existing_config
+    manage_host_keys
+    apply_and_validate_config
+    apply_service_change
+
+    # Print SHA-256 host key fingerprints, firewall tip, and final verification/rollback card
+    print_host_key_fingerprints
+    if [ "${QUIET}" -eq 0 ]; then
+        printf '\n'
+        log_info "Tip: Run '${SCRIPT_CMD} --firewall-guide' for ${OS_NAME} rate-limiting firewall rules."
+    fi
+    print_final_card
+
+    log_ok "Hardening process completed."
+    exit 0
+}
+
+# Allow unit tests to source this file without executing main() by setting SSHD_HARDEN_TEST=1
+if [ "${SSHD_HARDEN_TEST:-0}" -ne 1 ]; then
+    main "$@"
+fi
