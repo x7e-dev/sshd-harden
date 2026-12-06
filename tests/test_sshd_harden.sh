@@ -99,7 +99,7 @@ assert_exit_nonzero "rejects unknown CLI option" "${SCRIPT_PATH}" --definitely-n
 printf '\n2. Unit tests (sourced functions):\n'
 
 # Source inside a subshell per group so cleanup traps stay isolated from the runner
-(
+if (
     SSHD_HARDEN_TEST=1
     # shellcheck source=../sshd-harden
     . "${SCRIPT_PATH}"
@@ -138,8 +138,11 @@ printf '\n2. Unit tests (sourced functions):\n'
     mkdir -p "${_custom_tmp}"
     _got_tmp=$(TMPDIR="${_custom_tmp}" select_scratch_tmp_dir)
     [ "${_got_tmp}" = "${_custom_tmp}" ] || exit 17
-) && pass "filter_algorithms, strip_algorithm_token, append_unique_word, file_has_ssh_keys, select_scratch_tmp_dir" \
-  || fail "core pure helper unit tests failed"
+); then
+    pass "filter_algorithms, strip_algorithm_token, append_unique_word, file_has_ssh_keys, select_scratch_tmp_dir"
+else
+    fail "core pure helper unit tests failed"
+fi
 
 # Test detect_existing_settings against fixture configs
 _fx_dir="${TEST_TMP}/fx_ssh"
@@ -155,7 +158,7 @@ cat << 'EOF' > "${_fx_dir}/sshd_config.d/50-cloud-init.conf"
 AuthorizedKeysCommand /usr/bin/ec2-keys
 EOF
 
-(
+if (
     SSHD_HARDEN_TEST=1
     # shellcheck source=../sshd-harden
     . "${SCRIPT_PATH}"
@@ -184,8 +187,11 @@ ListenAddress ::
 EOF
     detect_existing_settings
     [ -z "${LISTEN_ADDRS}" ] || exit 25
-) && pass "detect_existing_settings (Port=N, Match boundary, ListenAddress, wildcard omission, drop-ins, AuthorizedKeysCommand)" \
-  || fail "detect_existing_settings fixture test failed"
+); then
+    pass "detect_existing_settings (Port=N, Match boundary, ListenAddress, wildcard omission, drop-ins, AuthorizedKeysCommand)"
+else
+    fail "detect_existing_settings fixture test failed"
+fi
 
 # Test generate_config_file output
 _gen_cfg="${TEST_TMP}/generated_sshd_config"

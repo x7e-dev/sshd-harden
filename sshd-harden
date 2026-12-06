@@ -1170,7 +1170,7 @@ check_ssh_keys() {
 
             # Skip accounts whose login shell prevents interactive SSH login
             case "${_shell}" in
-                */nologin|*/false|/sbin/nologin|/usr/sbin/nologin) continue ;;
+                */nologin|*/false) continue ;;
             esac
 
             [ -d "${_homedir}" ] || continue
